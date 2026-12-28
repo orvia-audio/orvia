@@ -107,7 +107,7 @@ def compile_linux(ir, output):
     objects = compile_units(read_manifest(ir), compile_file)
     run(cc, "-fuse-ld=lld-20", "-Wl,--gc-sections", "-Wl,-z,noexecstack", "-Wl,-z,relro,-z,now",
         "-s", *objects, "-lpulse", "-lcurl", "-lwayland-client", "-lxkbcommon", "-lxcb", "-lxcb-randr",
-        "-lwgpu_native", "-lharfbuzz", "-lfontconfig", "-lfreetype", "-ldbus-1", "-pthread", "-lm",
+        "-lwgpu_native", "-lharfbuzz", "-lfontconfig", "-lfreetype", "-pthread", "-lm",
         "-ldl", "-o", output)
 
 

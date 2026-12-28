@@ -123,7 +123,7 @@ def verify(work, exe):
 def render(exe, source, mode, observe, out):
     # Reused paths must never make a missing render look successful.
     out.unlink(missing_ok=True)
-    meters = out.with_suffix(".meters")
+    meters = out.with_name(out.name + ".meters")
     meters.unlink(missing_ok=True)
     args = [exe, source, out, mode]
     if not observe:

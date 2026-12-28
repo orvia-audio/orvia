@@ -17,8 +17,9 @@ function Measure-OrviaEngine([string]$Path, [int]$Round, [int]$Duration) {
     $status = Join-Path $dir 'status.json'
     $observe = Join-Path $dir 'observe'
     $settings = @{
-        input = 'wasapi:orvia-test-missing-input'
-        output = 'wasapi:orvia-test-missing-output'
+        # Use well-formed absent endpoint IDs so the OS can resolve their state.
+        input = 'wasapi:{0.0.1.00000000}.{00000000-0000-0000-0000-000000000098}'
+        output = 'wasapi:{0.0.0.00000000}.{00000000-0000-0000-0000-000000000099}'
         check_updates_automatically = $false
     } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $dir 'settings.json'),$settings)
@@ -48,11 +49,17 @@ function Measure-OrviaEngine([string]$Path, [int]$Round, [int]$Duration) {
         }
         $ready = $watch.Elapsed.TotalMilliseconds
         $report = $text | ConvertFrom-Json
-        if (!$report.message -or $report.message -like 'Streaming*') { throw "Unexpected route on $Path" }
+        if ($report.message -notlike '*disconnected*') { throw "Unexpected route on $Path" }
         $engine.Refresh()
-        $cpu = $engine.TotalProcessorTime
+        $initialCpu = $engine.TotalProcessorTime
         $firstPrivate = $engine.PrivateMemorySize64
         $halfPrivate = $firstPrivate
+        # The tray can still be initializing after the first report.
+        $watch.Restart()
+        [Threading.Thread]::Sleep(2000)
+        $engine.Refresh()
+        $cpu = $engine.TotalProcessorTime
+        $settling = $watch.Elapsed.TotalMilliseconds
         $watch.Restart()
         for ($i = 0; $i -lt $Duration; $i++) {
             [IO.File]::SetLastWriteTimeUtc($observe,[datetime]::UtcNow)
@@ -65,6 +72,9 @@ function Measure-OrviaEngine([string]$Path, [int]$Round, [int]$Duration) {
         $engine.Refresh()
         $spent = ($engine.TotalProcessorTime - $cpu).TotalMilliseconds
         $interval = $watch.Elapsed.TotalMilliseconds
+        if ($engine.HasExited -or (Get-Content -Raw -LiteralPath $status | ConvertFrom-Json).message -ne $report.message) {
+            throw "Engine changed state on $Path"
+        }
         [pscustomobject]@{
             Round = $Round
             Bytes = $image.Length
@@ -75,6 +85,8 @@ function Measure-OrviaEngine([string]$Path, [int]$Round, [int]$Duration) {
             MidPrivate = $halfPrivate
             PrivateBytes = $engine.PrivateMemorySize64
             Threads = $engine.Threads.Count
+            SettlingCpuMs = ($cpu - $initialCpu).TotalMilliseconds
+            SettlingMs = [Math]::Round($settling,3)
             CpuMs = $spent
             IntervalMs = [Math]::Round($interval,3)
             Message = $report.message

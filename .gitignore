@@ -2,3 +2,4 @@
 /dist/
 /driver/build/
 /platform/vendor/
+__pycache__/

@@ -99,7 +99,7 @@ target/measure mono-input
 python3 bench/compare.py target/measure --verify --rounds 0
 ```
 
-The transport test runs all 100 pairs of ten input and output periods from 128 to 4,096 frames, with two starting phases on both the processed and monitor paths. It also simulates two minutes with the output clock 100 ppm faster or slower on three pairs. These checks cover startup, continuous playback and the engine's missing and dropped frame counters. They do not simulate host scheduling.
+The transport test runs all 144 pairs of twelve input and output periods from 128 to 4,096 frames. Two starting phases on both the processed and monitor paths give 576 cases. It also simulates two minutes with the output clock 100 ppm faster or slower on three pairs and tests five individual callback delays. These checks cover startup, continuous playback and the engine's missing and dropped frame counters. The [larger delay sweep](performance.md#late-device-callbacks) also covers schedules that still lose audio.
 
 The processor still works in 480-frame blocks. A device period longer than two blocks can leave too little audio for the next callback, or fill the queue before playback begins. The engine accounts for the first capture burst and may start partway through a playback buffer. A pair of large periods can span more than 100 ms. In this case, the playback queue can retain up to 200 ms while both ends are delivering data. If either end stalls for over 100 ms, the engine drops frames older than 100 ms. Independent stall tests check both directions.
 

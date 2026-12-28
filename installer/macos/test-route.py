@@ -57,7 +57,7 @@ def loops(work):
 
 
 def read_probe(probe, observe=None):
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + (55 if observe else 20)
     while time.monotonic() < deadline:
         if observe:
             observe()

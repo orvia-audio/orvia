@@ -104,7 +104,7 @@ static double analyze(const char *label, const Reading readings[windows], double
     return level;
 }
 
-enum { total = rate + span * windows, dropped = 2 };
+enum { total = rate + span * windows, dropped = 2, interrupted = 7 };
 
 typedef struct {
     int frames;
@@ -129,6 +129,12 @@ static void receive(Trace *t, uint64_t stream) {
     for (size_t i = 0; i < got && t->frames < total; ++i) add_sample(t, result[i]);
 }
 
+static int has_gap(const Trace *t) {
+    for (int i = 0; i < windows; ++i)
+        if (t->left[i].longest >= 48 || t->right[i].longest >= 48) return 1;
+    return 0;
+}
+
 // Record the injected signal as well as the receiver. This distinguishes
 // gaps already present at the input from changes introduced later.
 static int measure(uint64_t playback, uint64_t reference, uint64_t capture, double expected) {
@@ -141,16 +147,21 @@ static int measure(uint64_t playback, uint64_t reference, uint64_t capture, doub
         float value = 0.25 * sin(i * 440 * (2 * M_PI / rate));
         tone[i] = (Frame){value, value};
     }
-    uint64_t deadline = audio_ticks() + 15000;
+    uint64_t previous = audio_ticks(), deadline = previous + 15000, longest = 0;
     size_t cursor = 0;
     Trace before = {0}, after = {0};
     while ((before.frames < total || after.frames < total) && audio_ticks() < deadline) {
+        uint64_t now = audio_ticks();
+        if (now - previous > longest) longest = now - previous;
+        previous = now;
         cursor += orvia_audio_push(playback, tone + cursor, 2 * (chunk - cursor));
         if (cursor == chunk) cursor = 0;
         receive(&before, reference);
         receive(&after, capture);
         audio_wait_ms(10);
     }
+    fprintf(stderr, "Longest interval between probe polls (requested 10 ms): %llu ms\n",
+            (unsigned long long)longest);
     if (before.frames != total || after.frames != total ||
         orvia_audio_counter(reference, dropped) || orvia_audio_counter(capture, dropped)) {
         fprintf(stderr, "Incomplete test capture: source %d, receiver %d of %d frames\n",
@@ -161,7 +172,12 @@ static int measure(uint64_t playback, uint64_t reference, uint64_t capture, doub
     double in_right = analyze("Source R", before.right, .25);
     double out_left = analyze("Receiver L", after.left, expected);
     double out_right = analyze("Receiver R", after.right, expected);
-    if (in_left == 0 || in_right == 0 || out_left == 0 || out_right == 0) return 3;
+    if (in_left == 0 || in_right == 0 || out_left == 0 || out_right == 0) {
+        // Only retry when the independent reference itself had a gap, or
+        // the probe missed two complete periods during an interrupted take.
+        if (has_gap(&before) || (longest >= 80 && has_gap(&after))) return interrupted;
+        return 3;
+    }
     printf("%.7f\n", (out_left + out_right) / 2);
     fflush(stdout);
     return 0;
@@ -175,8 +191,14 @@ static int session(uint64_t out, uint64_t ref, uint64_t in) {
     for (int gain = 100; gain >= 50; gain -= 50) {
         int command;
         if (scanf("%d", &command) != 1 || command != gain) return 5;
-        if (!check_periods(0)) return 6;
-        int result = measure(out, ref, in, gain / 400.0);
+        int result = interrupted;
+        for (int attempt = 1; attempt <= 3 && result == interrupted; ++attempt) {
+            if (!check_periods(0)) return 6;
+            fprintf(stderr, "Gain %d%%, complete take %d\n", gain, attempt);
+            result = measure(out, ref, in, gain / 400.0);
+            if (result == interrupted)
+                fprintf(stderr, "::warning::Interrupted take with a source gap or a probe stall\n");
+        }
         if (result != 0) return result;
     }
     return check_periods(0) ? 0 : 6;

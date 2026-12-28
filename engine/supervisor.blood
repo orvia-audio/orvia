@@ -5,12 +5,17 @@ struct Interests { waveform: bool, spectrum: bool, summary: bool }
 
 fn Interests.any(i: Interests) -> bool { i.waveform || i.spectrum || i.summary }
 
-fn interests(dir: str, now: u64) -> Interests needs { std.sys.Fs } {
+fn interests(dir: str, now: u64, streaming: bool) -> Interests needs { std.sys.Fs } {
+    let waveform = desktop.recent(dir,"observe-window-waveform",now) || desktop.recent(dir,"observe",now)
+    // A disconnected engine only publishes health. On a live route two
+    // observers can simultaneously request different plots.
+    let spectrum = (streaming || !waveform) &&
+        (desktop.recent(dir,"observe-window-spectrum",now) || desktop.recent(dir,"observe-spectrum",now))
     Interests {
-        waveform: desktop.recent(dir,"observe-window-waveform",now) || desktop.recent(dir,"observe",now)
-        spectrum: desktop.recent(dir,"observe-window-spectrum",now) || desktop.recent(dir,"observe-spectrum",now)
-        summary: desktop.recent(dir,"observe-window-summary",now) || desktop.recent(dir,"observe-test-summary",now) ||
-                 desktop.recent(dir,"observe-summary",now)
+        waveform, spectrum
+        summary: !waveform && !spectrum &&
+                 (desktop.recent(dir,"observe-window-summary",now) || desktop.recent(dir,"observe-test-summary",now) ||
+                  desktop.recent(dir,"observe-summary",now))
     }
 }
 
@@ -116,7 +121,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
             break
         }
         let time = desktop.wall_ns()
-        let view = interests(s.dir,time)
+        let view = interests(s.dir,time,true)
         let trial = desktop.audition(s.dir)
         let ack: Option<desktop.Stamp> = .None
         if trial is .Some(a) && a.active(data,time) {
@@ -191,7 +196,7 @@ fn supervise(dir: str, stop_path: str) needs {
             }
         } else { s.report("Cannot read settings") }
         previous = move current
-        let visible = interests(dir,desktop.wall_ns()).any()
+        let visible = interests(dir,desktop.wall_ns(),false).any()
         s.publish(visible,desktop.Status { observed: desktop.Stamp {} })
         if !s.wait(visible) { break }
     }

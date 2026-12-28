@@ -102,7 +102,7 @@ jobs:
         run: |
           clang -Wall -Werror -O2 -std=c23 -mmacosx-version-min=13.0 installer/macos/test-wait.c -o target/test-wait
           target/test-wait
-          python3 installer/macos/compile.py arm64 --test-fallback
+          python3 installer/compile.py arm64 --test-fallback
           python3 tests/launch.py target/fallback/arm64/orvia
       - name: Package both macOS architectures
         run: |

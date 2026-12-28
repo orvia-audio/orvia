@@ -16,7 +16,7 @@ case "$(uname -s)-$(uname -m)" in
             *) echo "Unsupported Mac target: $arch" >&2; exit 1 ;;
         esac
         python3 tools/prepare.py
-        python3 installer/macos/compile.py "$arch"
+        python3 installer/compile.py "$arch"
         app="$work/image/Orvia.app"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Orvia.iconset"
         install -m755 "target/release/$arch/orvia" "target/release/$arch/orvia-engine" "$app/Contents/MacOS/"
@@ -41,7 +41,7 @@ case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)
         python3 tools/prepare.py --wgpu
         source installer/linux/environment.sh
-        blood --frozen build orvia.main --opt 3 -o target/release/orvia
+        python3 installer/compile.py linux
         blood --frozen build engine.main --opt 3 -o target/release/orvia-engine
         root="$work/package"
         install -Dm755 target/release/orvia "$root/usr/bin/orvia"

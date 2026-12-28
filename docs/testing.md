@@ -34,13 +34,13 @@ bash installer/desktop.sh x86_64
 bash installer/macos/test-package.sh dist/*-aarch64.dmg
 ```
 
-The unmodified compiler runtime expects macOS 14.4. [compile.py](../installer/macos/compile.py) links release IR for 13.0 and redirects four synchronization calls to [wait.c](../installer/macos/wait.c). The wrapper selects system functions on 14.4+ and a condition variable implementation on earlier releases. Exercise that path on a newer host with `python3 installer/macos/compile.py arm64 --test-fallback` and `python3 tests/launch.py target/fallback/arm64/orvia`.
+The unmodified compiler runtime expects macOS 14.4. [compile.py](../installer/compile.py) links release IR for 13.0 and redirects four synchronization calls to [wait.c](../installer/macos/wait.c). The wrapper selects system functions on 14.4+ and a condition variable implementation on earlier releases. Exercise that path on a newer host with `python3 installer/compile.py arm64 --test-fallback` and `python3 tests/launch.py target/fallback/arm64/orvia`.
 
 The app is ad-hoc signed. If Gatekeeper blocks first launch, review the app in **System Settings → Privacy & Security**. The automated driver test runs only on a disposable GitHub-hosted runner. It temporarily adds two BlackHole loops and removes the drivers after the test.
 
 ## Ubuntu 24.04 amd64
 
-Install the packages listed in the Linux job of the [desktop workflow](../.github/workflows/desktop.yml). The GPU package needs headers in a system include directory. Use a clean build environment or check for conflicting WebGPU headers before installing them. The binary links the pinned library from the workspace.
+Install the packages listed in the Linux job of the [desktop workflow](../.github/workflows/desktop.yml). The GPU package needs headers in a system include directory. Use a clean build environment or check for conflicting WebGPU headers before installing them. The binary links the pinned library from the workspace. Use `installer/desktop.sh` for the desktop build. [compile.py](../installer/compile.py) replaces the half-float unpack function in a temporary copy of the UI shader so software Vulkan devices without that operation can render the mixer.
 
 ```sh
 python3 tools/prepare.py --compiler --wgpu

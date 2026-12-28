@@ -46,7 +46,7 @@ def test_binary():
     """Compile the independent fixture entry point without starting an engine."""
     binary = ROOT / "target" / "orvia-snapshot"
     binary.parent.mkdir(exist_ok=True)
-    subprocess.run(["blood", "--frozen", "build", "orvia.snapshots.main", "--opt", "3", "-o", binary],
+    subprocess.run(["python3", "installer/compile.py", "linux-snapshots"],
                    cwd=ROOT, check=True)
     return binary
 
@@ -72,9 +72,12 @@ def window_manager():
         manager.wait(timeout=10)
 
 
-def capture(executable, directory, scene, language):
+def capture(executable, directory, scene, language, *, cpu="avx"):
+    # Use the same software Vulkan driver and vector width on all runners.
+    driver, = Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json")
     env = dict(os.environ, ORVIA_SNAPSHOT_SCENE=scene, ORVIA_SNAPSHOT_LANGUAGE=language,
                FONTCONFIG_FILE=str(HERE / "fonts.conf"),
+               VK_DRIVER_FILES=str(driver), GALLIUM_OVERRIDE_CPU_CAPS=cpu, LP_NATIVE_VECTOR_WIDTH="128",
                XDG_DATA_HOME=str(directory), XDG_RUNTIME_DIR=str(directory), XDG_SESSION_TYPE="x11", LANG="C.UTF-8",
                LC_ALL="C.UTF-8")
     env.pop("WAYLAND_DISPLAY", None)
@@ -155,6 +158,9 @@ def main():
         directory = Path(tmp)
         install_fallback_fonts(directory)
         subprocess.run(["xdotool", "mousemove", "0", "0"], check=True)
+        # Without half conversion support the original shader fails to compile.
+        # A blank or single-colour frame fails the settled-frame check.
+        capture(executable, directory, "mixer", "en", cpu="sse2")
         for relative in sorted(cases):
             image = capture(executable, directory, relative.stem, relative.parent.name)
             save(image, OUTPUT / "actual" / relative)

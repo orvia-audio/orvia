@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Version,
-    [Parameter(Mandatory)][string]$Series
+    [string]$Series = '0.11'
 )
 $ErrorActionPreference = 'Stop'
 if ($Series -notmatch '^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$' -or

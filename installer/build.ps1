@@ -35,7 +35,7 @@ try {
     $version = & python @metadata
     if ($LASTEXITCODE -ne 0) { throw 'Failed to read distribution metadata' }
     # Each stable release and its preceding snapshots share an installer series.
-    $productVersion = & "$PSScriptRoot/product-version.ps1" -Version $version -Series '0.10'
+    $productVersion = & "$PSScriptRoot/product-version.ps1" -Version $version
     $icon = "$work/orvia.ico"
     $bin = New-Item -Type Directory -Force "$root/target/release"
     Run python @('tools/prepare.py')

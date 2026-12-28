@@ -1,5 +1,5 @@
 namespace desktop
-pub const VERSION: str = "0.1.6"
+pub const VERSION: str = "0.1.7-snapshot.1"
 pub const CHOOSE_OUTPUT: str = "Choose a virtual output in microphone settings"
 
 @derive(std.Json, Eq)

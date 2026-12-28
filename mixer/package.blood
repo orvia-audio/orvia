@@ -1,7 +1,7 @@
 Package {
     name: "orvia"
     entry: "orvia.main"
-    version: "0.1.6"
+    version: "0.1.7-snapshot.1"
     ffi: Ffi {
         symbols: ["orvia_file_*", "orvia_release_*"]
         common: Link { c_sources: ["storage.c", "release.c"], c_flags: ["-std=c23"] }

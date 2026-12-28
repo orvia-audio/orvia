@@ -105,6 +105,14 @@ The same graph ran DeepFilterNet3 with the mixer open in an active 830 × 610 wi
 | Mixer | 34.68% | 24.18% | -30.3% | 129.04 | 151.78 | 151.56 | 181.31 |
 | Combined | 46.62% | 33.22% | -28.7% | 140.14 | 161.48 | 165.88 | 197.35 |
 
+### Changing controls during playback
+
+A separate [continuous test](measurements/control-changes.csv) supplied a 440 Hz sine wave at 0.12 full scale on the left and 880 Hz at 0.22 on the right. Each engine ran ten cycles of eight configurations, spending four seconds on each. The order was stereo bypass, half gain with monitoring, mono with monitoring, DeepFilterNet3, RNNoise, WebRTC, mute and 150% gain. Waveform and spectrum observers alternated. This was a functionality check with the two builds run sequentially.
+
+Each engine delivered 15,379,200 stereo frames to a recording client and reported zero missing and dropped frames at all 80 checks. At each check the most recent 100 ms had finite samples in range. Mono produced identical channels and mute produced silence. With suppression off the test checked channel amplitudes from RMS times √2 and measured both frequencies on each channel by projecting onto sine and cosine waves. It allowed 0.006 absolute amplitude error in stereo and at most 0.008 at the opposite frequency. Mono required 0.06 at 440 Hz and 0.11 at 880 Hz within 0.008.
+
+The base held eight open file descriptors at every check. The port used 16 without monitoring and 24 with it. That count returned to 16 after each cycle. The port uses separate PulseAudio connections for each stream.
+
 ## Starting the engine with missing devices
 
 A new, isolated user directory selected two deliberately nonexistent devices on every launch. One pair warmed the caches. Ten more pairs alternated launch order. Readiness is the time from starting the engine to the first readable status report. UI startup and a working audio route have different latency. The tray may still initialize after the report. To keep that cost visible, the startup data separates the first two seconds after the report from the following ten with an active observer.

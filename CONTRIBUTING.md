@@ -32,6 +32,8 @@ sh tests/ui/run.sh
 
 A mismatch saves the actual image, the previous image and a highlighted diff under `target/ui-snapshots/`. CI uploads them as `ui-snapshot-differences`. For an intentional change, append `--update` and review the changed PNGs in [the baseline directory](tests/ui/snapshots). Add a fixture and a capture case when adding a screen.
 
+Two Ubuntu hosts with Mesa 25.2.8 consistently produced slightly different rounding at blended edges. The [reviewed pairs](tests/ui/rounding.sha256) pin the SHA-256 of the baseline RGB bytes followed by the alternative RGB bytes and list the image path. An unrecognized one-level change still fails. Remove the corresponding line when replacing a PNG. Only add a new pair after inspecting the highlighted pixels and reproducing the same result on a second run.
+
 ## Workflow dependencies
 
 After editing an action reference, run `gh actions-lock` and commit the generated lockfile with the workflow. Run `gh actions-lock --verify` to check the pins.

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import subprocess
 import tempfile
 import time
 
-from fontTools.ttLib import TTFont
 from PIL import Image, ImageChops, ImageGrab, ImageOps
 
 
@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASELINES = HERE / "snapshots"
 OUTPUT = ROOT / "target/ui-snapshots"
+ROUNDING = set((HERE / "rounding.sha256").read_text().splitlines())
 SCENES = (
     "mixer", "mixer-full", "mixer-bypass", "mixer-spectrum", "mixer-spectrum-inspect",
     "mixer-spectrum-silent", "devices", "devices-picker", "preferences",
@@ -32,6 +33,8 @@ SCENES = (
 
 def install_fallback_fonts(directory):
     """Give every CI render the same Japanese faces, including full-width punctuation."""
+    from fontTools.ttLib import TTFont
+
     fonts = directory / "fonts"
     fonts.mkdir()
     for weight in ("Regular", "Bold"):
@@ -134,6 +137,15 @@ def compare(image, relative):
         delta = ImageChops.difference(expected, image)
         if not delta.getbbox():
             return True
+        # Two hosts with the same Mesa version consistently round a few
+        # blended edges differently. Require the exact reviewed pair of RGB
+        # buffers. A single new value in either image invalidates the match.
+        if max(high for _, high in delta.getextrema()) == 1:
+            digest = hashlib.sha256(expected.tobytes() + image.tobytes()).hexdigest()
+            pair = f"{digest} {relative.as_posix()}"
+            if pair in ROUNDING:
+                return True
+            print(f"Unrecognized rounding: {pair}", flush=True)
         mask = ImageChops.lighter(ImageChops.lighter(delta.getchannel(0), delta.getchannel(1)),
                                  delta.getchannel(2)).point(lambda value: 255 if value else 0)
         overlay = ImageOps.grayscale(image).convert("RGB")

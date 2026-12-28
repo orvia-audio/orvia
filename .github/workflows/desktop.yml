@@ -82,55 +82,90 @@ jobs:
           path: dist/Orvia-*.deb
           if-no-files-found: error
 
-  mac:
-    runs-on: macos-15
+  # Blood publishes a native Apple silicon compiler. Stage its portable IR
+  # on Linux so an Intel host can build and exercise both disk images too.
+  apple-ir:
+    runs-on: ubuntu-24.04
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      BLOOD_CC: clang-20
       MACOSX_DEPLOYMENT_TARGET: "14.4"
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Prepare Blood and Core Audio
+      - name: Generate macOS IR with the pinned compiler
         run: |
-          python3 tools/prepare.py --compiler
-          echo "$PWD/target/blood" >> "$GITHUB_PATH"
-      - name: Check Blood packages and native tests
-        run: |
+          if ! command -v clang-20; then
+            sudo apt-get update -qq
+            sudo apt-get install -y clang-20
+          fi
+          python3 tools/prepare.py --compiler --miniaudio
+          export PATH="$PWD/target/blood:$PATH"
           blood pkg fetch
-          blood --frozen test mix desktop engine orvia --release --engine native
+          python3 installer/compile.py arm64 --emit-ir
+          python3 installer/compile.py x86_64 --emit-ir
+          tar -czf apple-ir.tar.gz -C target apple-ir
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macOS-IR
+          path: apple-ir.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  intel:
+    needs: apple-ir
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: macOS-IR
+      - name: Check the audio transport and macOS 13 synchronization fallback
+        run: |
+          python3 tools/prepare.py
+          mkdir -p target
+          tar -xzf apple-ir.tar.gz -C target
           clang -std=c23 -Wall -Wextra -Werror -O2 tests/transport.c -o target/transport
           target/transport
-      - name: Exercise the macOS 13 synchronization fallback
-        run: |
           clang -Wall -Werror -O2 -std=c23 -mmacosx-version-min=13.0 installer/macos/test-wait.c -o target/test-wait
           target/test-wait
-          python3 installer/compile.py arm64 --test-fallback
-          python3 tests/launch.py target/fallback/arm64/orvia
-      - name: Package both macOS architectures
+          python3 installer/compile.py x86_64 --from-ir --test-fallback
+          python3 tests/launch.py target/fallback/x86_64/orvia
+      - name: Package and verify both architectures
         run: |
-          bash installer/desktop.sh arm64
-          bash installer/desktop.sh x86_64
+          bash installer/desktop.sh arm64 --from-ir
+          bash installer/desktop.sh x86_64 --from-ir
+      - name: Open the Intel image and measure the BlackHole route
+        timeout-minutes: 6
+        run: bash installer/macos/test-package.sh dist/*x86_64.dmg --route
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Orvia-macOS-X64
           path: dist/Orvia-*-x86_64.dmg
           if-no-files-found: error
-      - name: Open the Apple silicon image and measure the BlackHole route
-        timeout-minutes: 6
-        run: bash installer/macos/test-package.sh dist/*aarch64.dmg --route
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Orvia-macOS-ARM64
           path: dist/Orvia-*-aarch64.dmg
           if-no-files-found: error
 
-  intel:
-    needs: mac
-    runs-on: macos-15-intel
+  mac:
+    needs: intel
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.4"
     steps:
       - uses: actions/checkout@v7.0.1
+      - name: Run the native Blood tests on Apple silicon
+        run: |
+          python3 tools/prepare.py --compiler
+          export PATH="$PWD/target/blood:$PATH"
+          blood pkg fetch
+          blood --frozen test mix desktop engine orvia --release --engine native
+          python3 installer/compile.py arm64 --test-fallback
+          python3 tests/launch.py target/fallback/arm64/orvia
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: Orvia-macOS-X64
+          name: Orvia-macOS-ARM64
           path: dist
-      - name: Verify and launch the packaged Intel application
-        run: bash installer/macos/test-package.sh dist/*x86_64.dmg
+      - name: Verify and launch the packaged Apple silicon application
+        run: bash installer/macos/test-package.sh dist/*aarch64.dmg

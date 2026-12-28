@@ -52,7 +52,7 @@ def compile_units(files, compile_file):
         return list(pool.map(compile_file, enumerate(files)))
 
 
-def compile_apple(ir, arch, output, mixer, *, fallback=False):
+def compile_apple(ir, work, arch, output, mixer, *, fallback=False):
     target = f"--target={arch}-apple-macosx13.0"
     files = read_manifest(ir)
     files.append((APPLE / "wait.c", ["-O3", "-std=c23"] + (["-DORVIA_TEST_WAIT"] if fallback else [])))
@@ -60,7 +60,7 @@ def compile_apple(ir, arch, output, mixer, *, fallback=False):
     def compile_file(job):
         index, (src, flags) = job
         options = [arg for arg in flags if not arg.startswith("--target=")]
-        obj = ir / f"unit-{index}.o"
+        obj = work / f"unit-{index}.o"
         if src.suffix == ".ll":
             # Only route the four runtime imports through the compatibility
             # layer. Leave the generated files and installed toolchain intact.
@@ -115,11 +115,14 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("arch", choices=["arm64", "x86_64", "linux", "linux-snapshots"])
     cli.add_argument("--test-fallback", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--emit-ir", action="store_true", help="Stage Apple IR for the Intel Mac build")
+    mode.add_argument("--from-ir", action="store_true", help="Link already staged Apple IR")
     opts = cli.parse_args()
     arch = opts.arch
     if arch.startswith("linux"):
-        if opts.test_fallback:
-            cli.error("--test-fallback is for macOS")
+        if opts.test_fallback or opts.emit_ir or opts.from_ir:
+            cli.error("IR staging and fallback testing require a macOS target")
         snapshots = arch == "linux-snapshots"
         entry = "orvia.snapshots.main" if snapshots else "orvia.main"
         output = Path("target/orvia-snapshot" if snapshots else "target/release/orvia")
@@ -129,14 +132,23 @@ def main():
             run("blood", "--frozen", "build", entry, "--emit", "ir", "-o", ir)
             compile_linux(ir, output)
         return
-    target = "macos-x64" if arch == "x86_64" else "aarch64-apple-darwin"
+    if opts.test_fallback and opts.emit_ir:
+        cli.error("The fallback is selected at link time")
+    target = "x86_64-apple-darwin" if arch == "x86_64" else "aarch64-apple-darwin"
     dest = Path("target") / ("fallback" if opts.test_fallback else "release") / arch
     dest.mkdir(parents=True, exist_ok=True)
     for entry, binary in [("engine.main", "orvia-engine"), ("orvia.main", "orvia")]:
         with tempfile.TemporaryDirectory() as tmp:
-            ir = Path(tmp) / "ir"
-            run("blood", "--frozen", "build", entry, "--target", target, "--emit", "ir", "-o", ir)
-            compile_apple(ir, arch, dest / binary, entry == "orvia.main", fallback=opts.test_fallback)
+            parent = Path("target/apple-ir") / arch if opts.emit_ir or opts.from_ir else Path(tmp)
+            parent.mkdir(parents=True, exist_ok=True)
+            ir = parent / binary
+            if not opts.from_ir:
+                run("blood", "--frozen", "build", entry, "--target", target, "--emit", "ir", "-o", ir)
+            if opts.emit_ir:
+                continue
+            if (ir / "MANIFEST.txt").read_text().splitlines()[1:3] != [f"entry: {entry}", f"target: {target}"]:
+                raise ValueError(f"Wrong entry or target in {ir}")
+            compile_apple(ir, Path(tmp), arch, dest / binary, entry == "orvia.main", fallback=opts.test_fallback)
 
 
 if __name__ == "__main__":

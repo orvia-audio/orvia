@@ -66,11 +66,12 @@ def toolchain():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wgpu", action="store_true", help="Stage Linux x86-64 headers and library in target/wgpu")
+    parser.add_argument("--miniaudio", action="store_true", help="Stage the Apple audio header for cross-compilation")
     parser.add_argument("--compiler", action="store_true", help="Unpack the host compiler under target/blood")
     args = parser.parse_args()
     if args.compiler:
         toolchain()
-    if sys.platform in ("win32", "darwin"):
+    if args.miniaudio or sys.platform in ("win32", "darwin"):
         fetch(MINIAUDIO, ROOT / "platform/vendor/miniaudio.h")
     if args.wgpu:
         archive = ROOT / "target/wgpu-linux-x86_64-release.zip"

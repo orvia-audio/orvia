@@ -8,15 +8,23 @@ version=$(python3 installer/distribution.py --notices "$work/THIRD-PARTY-NOTICES
 export BLOOD_CPU=generic
 
 case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64)
-        arch=${1:-arm64}
+    Darwin-arm64|Darwin-x86_64)
+        arch=${1:-$(uname -m)}
+        if [[ $# -gt 2 || ($# -eq 2 && ${2:-} != --from-ir) ]]; then
+            echo "Usage: $0 [arm64|x86_64] [--from-ir]" >&2
+            exit 1
+        fi
         case "$arch" in
             arm64) host=aarch64 ;;
             x86_64) host=x86_64 ;;
             *) echo "Unsupported Mac target: $arch" >&2; exit 1 ;;
         esac
-        python3 tools/prepare.py
-        python3 installer/compile.py "$arch"
+        if [[ ${2:-} == --from-ir ]]; then
+            python3 installer/compile.py "$arch" --from-ir
+        else
+            python3 tools/prepare.py
+            python3 installer/compile.py "$arch"
+        fi
         app="$work/image/Orvia.app"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Orvia.iconset"
         install -m755 "target/release/$arch/orvia" "target/release/$arch/orvia-engine" "$app/Contents/MacOS/"

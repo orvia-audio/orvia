@@ -22,7 +22,7 @@ The standard MSI works with installed virtual audio cables. It does not install 
 
 ## macOS
 
-Use an Apple silicon build host with recent Xcode Command Line Tools (Apple Clang 21 and a macOS 26 SDK). The build host produces both macOS 13+ images. The second packaging command below is for Intel Macs.
+Use an Apple silicon build host with recent Xcode Command Line Tools and a macOS 26 or newer SDK. The build host produces both macOS 13+ images. The second packaging command below is for Intel Macs.
 
 ```sh
 python3 tools/prepare.py --compiler
@@ -37,6 +37,31 @@ bash installer/macos/test-package.sh dist/*-aarch64.dmg
 The unmodified compiler runtime expects macOS 14.4. [compile.py](../installer/compile.py) links release IR for 13.0 and redirects four synchronization calls to [wait.c](../installer/macos/wait.c). The wrapper selects system functions on 14.4+ and a condition variable implementation on earlier releases. Exercise that path on a newer host with `python3 installer/compile.py arm64 --test-fallback` and `python3 tests/launch.py target/fallback/arm64/orvia`.
 
 The app is ad-hoc signed. If Gatekeeper blocks first launch, review the app in **System Settings → Privacy & Security**. The automated driver test runs only on a disposable GitHub-hosted runner. It temporarily adds two BlackHole loops and removes the drivers after the test.
+
+### Building on an Intel Mac
+
+The pinned compiler for macOS runs on Apple silicon. CI uses the same compiler version on Linux to produce self-contained LLVM IR and native sources for both targets. From a fresh Ubuntu checkout with Python, Git and Clang 20 installed, run the following commands.
+
+```sh
+python3 tools/prepare.py --compiler --miniaudio
+export BLOOD_CC=clang-20
+export PATH="$PWD/target/blood:$PATH"
+export BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CPU=generic MACOSX_DEPLOYMENT_TARGET=14.4
+blood pkg fetch
+python3 installer/compile.py arm64 --emit-ir
+python3 installer/compile.py x86_64 --emit-ir
+tar -czf apple-ir.tar.gz -C target apple-ir
+```
+
+Copy your archive to a checkout of the same commit on the Mac. Link and sign with the local SDK. Use a fresh archive after any source or dependency change.
+
+```sh
+mkdir -p target
+tar -xzf apple-ir.tar.gz -C target
+bash installer/desktop.sh x86_64 --from-ir
+bash installer/desktop.sh arm64 --from-ir
+bash installer/macos/test-package.sh dist/*-x86_64.dmg
+```
 
 ## Ubuntu 24.04 amd64
 

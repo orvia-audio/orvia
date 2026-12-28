@@ -1,9 +1,11 @@
 # Audio and runtime comparison
 
-The comparison starts at [feeab542](https://github.com/orvia-audio/orvia/commit/feeab542fa125b28b8c32c6605b77ba10fd8d2cf). The port uses Blood 0.0.25. The processor comparison used [aefc72f](https://github.com/orvia-audio/orvia/commit/aefc72faa56b1be46d9858c90baba32a2cfc00da), which still reported 0.1.6. The startup, streaming, upgrade and executable size checks used [794a3fe](https://github.com/orvia-audio/orvia/commit/794a3fe30d5a8cc0f78cb034bc9d3eb4a9b75255), packaged as 0.1.7-snapshot.1. The processor code is identical in the two builds. Each pair used release builds on the same host with the same input and model data. Changes are relative to the base, before rounding.
+The comparison starts at [feeab542](https://github.com/orvia-audio/orvia/commit/feeab542fa125b28b8c32c6605b77ba10fd8d2cf). The port uses Blood 0.0.25. The processor comparison used [aefc72f](https://github.com/orvia-audio/orvia/commit/aefc72faa56b1be46d9858c90baba32a2cfc00da), which still reported 0.1.6. The startup, streaming and executable size results below use [b6a304e](https://github.com/orvia-audio/orvia/commit/b6a304eaa62e5b740c8d74a1a6a9639b0ba7fe00), packaged as 0.1.7-snapshot.1. The processor code is unchanged across these builds. Each comparison used release binaries, the same host, input and model data. Changes are relative to the base, before rounding.
+
+For the second round we extracted the standard Windows [base](https://github.com/orvia-audio/orvia/actions/runs/45235760248) and [PR](https://github.com/orvia-audio/orvia/actions/runs/52294811291) MSI files. We used the Ubuntu [base](https://github.com/orvia-audio/orvia/actions/runs/45235760123) and [PR](https://github.com/orvia-audio/orvia/actions/runs/52294811272) packages on the same isolated graph. macOS timings use native Apple silicon builds. The [first round](https://github.com/orvia-audio/orvia/blob/b6a304eaa62e5b740c8d74a1a6a9639b0ba7fe00/docs/performance.md) used local builds of [794a3fe](https://github.com/orvia-audio/orvia/commit/794a3fe30d5a8cc0f78cb034bc9d3eb4a9b75255). We repeated the mixed-version upgrade test with the packaged builds. Tests of the Windows clock change after the second round appear under desktop compatibility.
 
 - On this hardware the noise filters stayed within 0.000004 of full scale compared with the base. Processing time varied by host and filter. WebRTC was faster on all three. Windows DeepFilterNet3 had a higher median and a longer tail.
-- The virtual Linux route used less CPU and delivered test pulses about 15 ms earlier. Memory use rose with the waveform visible. Disconnected Windows and macOS engines reported status sooner but used more CPU while retrying.
+- The virtual Linux route used less CPU and delivered test pulses about 15 ms earlier. Memory use rose with the waveform visible. Disconnected Windows and macOS engines reported status sooner. The Mac used more CPU while retrying. The direction varied across Windows runs.
 
 ## Did the audio change?
 
@@ -74,6 +76,18 @@ Microseconds per 10 ms block, with two different input channels and meters off. 
 | RNNoise | 56.185 | 54.377 | -3.2% | 96.141 | 108.934 | +13.3% |
 | WebRTC | 31.158 | 16.209 | -48.0% | 60.249 | 37.009 | -38.6% |
 
+### Consistency across paired rounds
+
+For each pair, we compared the two p50 values from that round. The table shows the median of these percentage changes and how often the port was faster. The processing tables above compare the separate medians of the two builds. A few unusually fast or slow rounds can affect the two statistics differently.
+
+| Stereo, meters off | Windows | macOS | Linux |
+| --- | ---: | ---: | ---: |
+| DeepFilterNet3 | +3.2% · 6/20 | −66.7% · 10/10 | +1.3% · 2/10 |
+| RNNoise | −1.3% · 12/20 | −19.8% · 10/10 | −3.8% · 10/10 |
+| WebRTC | −48.0% · 20/20 | −33.3% · 10/10 | −46.9% · 10/10 |
+
+WebRTC reduced median block time in all 40 pairs. The smaller changes in RNNoise on Windows and DeepFilterNet3 on Linux were less consistent.
+
 The paired Windows timings reflect normal desktop scheduling on one logical CPU. Measurements below one microsecond approach the clock resolution. Results varied more from round to round on Windows than on the Mac. For example, median per-round p99 changed from 503.1 to 812.75 µs on Windows with independent channels and DeepFilterNet3. The median of the 20 *paired* percentage changes was +15.3%, with the candidate faster in 9 rounds. Neither statistic guarantees real-time delivery. In an earlier development run both processors had individual p99 readings above 10 ms.
 
 With meters on and independent channels, median processing time for DeepFilterNet3 changed by +3.3% on Windows and −66.7% on macOS. The same Linux configuration changed by −0.3%. The macOS metered bypass also cost more, rising from 1.15 to 1.35 µs with tone controls off and from 4.23 to 4.60 µs with them on. The highest individual p99 among these 20 workload combinations was 1.73 → 3.17 ms on Windows, 2.04 → 0.68 ms on macOS and 0.51 → 0.52 ms on Linux.
@@ -82,7 +96,7 @@ With meters on and independent channels, median processing time for DeepFilterNe
 
 The installed Linux engine ran in Ubuntu 24.04.5 with PipeWire 1.0.5, on a Core i9-14900F under WSL2. The container had five CPUs and 6 GiB available. Both builds used the same isolated graph. Four pairs per configuration alternated execution order. The [40 runs](measurements/linux-route.csv) all delivered a finite signal to the receiver. Every engine reported zero missing and dropped frames. These are the application's counters, which cannot rule out a dropout elsewhere in the chain.
 
-**Delay with suppression off fell from 69.63 to 54.98 ms** (−14.65 ms, −21.0%). The ranges were 63.60–75.58 and 52.42–57.54 ms respectively. A single 48 kHz capture recorded the test microphone on one channel and the virtual microphone on the other. The [route benchmark](../bench/route.py) compares matching onsets above 0.1 full scale for 14 bursts of 440 Hz per run. Each median pools 56 onsets. The port uses 5 ms PulseAudio requests and a 20 ms playback target. A different sound server, device or graph can change the delay.
+**Delay with suppression off fell from 69.65 to 54.17 ms** (−15.48 ms, −22.2%). The ranges were 68.27–75.58 and 52.42–55.00 ms respectively. A single 48 kHz capture recorded the test microphone on one channel and the virtual microphone on the other. The [route benchmark](../bench/route.py) compares matching onsets above 0.1 full scale for 14 bursts of 440 Hz per run. Each median pools 56 onsets. The port uses 5 ms PulseAudio requests and a 20 ms playback target. A different sound server, device or graph can change the delay.
 
 ### Background engine
 
@@ -90,26 +104,28 @@ The filters processed the keyboard recording. The off case used the pulse train.
 
 | Filter | Base CPU | Blood CPU | Change | Base PSS | Blood PSS | Base RSS | Blood RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Off | 6.45% | 3.85% | -40.3% | 5.15 | 4.75 | 8.18 | 10.54 |
-| DeepFilterNet3 | 9.20% | 6.30% | -31.5% | 11.15 | 10.16 | 14.25 | 16.03 |
-| RNNoise | 9.00% | 5.40% | -40.0% | 5.86 | 4.83 | 9.05 | 10.60 |
-| WebRTC | 6.75% | 3.55% | -47.4% | 5.83 | 4.85 | 8.89 | 10.75 |
+| Off | 3.55% | 1.65% | -53.5% | 5.22 | 4.80 | 8.21 | 10.63 |
+| DeepFilterNet3 | 5.60% | 3.70% | -33.9% | 10.98 | 10.21 | 14.01 | 16.07 |
+| RNNoise | 4.20% | 2.10% | -50.0% | 5.86 | 4.96 | 8.92 | 10.79 |
+| WebRTC | 4.15% | 1.90% | -54.2% | 5.80 | 4.94 | 8.82 | 10.86 |
 
 ### With the waveform visible
 
-The same graph ran DeepFilterNet3 with the mixer open in an active 830 × 610 window. Each run checked for a waveform observer and nonempty peak data. The process totals exclude the sound server, test programs and display server. Combined values use the median of per-run sums. The port used less CPU, but the combined PSS grew by 21.33 MiB. Xvfb, Openbox and software Vulkan rendering make these poor predictors of a hardware GPU's cost.
+The same graph ran DeepFilterNet3 with the mixer open in an active 830 × 610 window. Each run checked for a waveform observer and nonempty peak data. The process totals exclude the sound server, test programs and display server. Combined values use the median of per-run sums. Combined CPU use fell by 16.0% and combined PSS grew by 1.59 MiB. The first round measured a 28.7% CPU decrease and a 21.33 MiB PSS increase. These runs used Xvfb, Openbox and software Vulkan rendering (Mesa 25.2.8 in the second round). The package builds and environment differed between rounds. The results are poor predictors of a hardware GPU's cost.
 
 | Process | Base CPU | Blood CPU | Change | Base PSS | Blood PSS | Base RSS | Blood RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Engine | 11.95% | 9.04% | -24.3% | 11.11 | 9.72 | 14.30 | 16.12 |
-| Mixer | 34.68% | 24.18% | -30.3% | 129.04 | 151.78 | 151.56 | 181.31 |
-| Combined | 46.62% | 33.22% | -28.7% | 140.14 | 161.48 | 165.88 | 197.35 |
+| Engine | 5.95% | 4.00% | -32.8% | 10.93 | 9.74 | 14.11 | 16.12 |
+| Mixer | 23.64% | 20.84% | -11.8% | 146.89 | 149.74 | 151.15 | 160.96 |
+| Combined | 29.64% | 24.89% | -16.0% | 157.92 | 159.51 | 165.41 | 177.13 |
 
 ### Changing controls during playback
 
-A separate [continuous test](measurements/control-changes.csv) supplied a 440 Hz sine wave at 0.12 full scale on the left and 880 Hz at 0.22 on the right. Each engine ran ten cycles of eight configurations, spending four seconds on each. The order was stereo bypass, half gain with monitoring, mono with monitoring, DeepFilterNet3, RNNoise, WebRTC, mute and 150% gain. Waveform and spectrum observers alternated. This was a functionality check with the two builds run sequentially.
+A separate [continuous test](measurements/control-changes.csv) supplied a 440 Hz sine wave at 0.12 full scale on the left and 880 Hz at 0.22 on the right. Each engine ran ten cycles of eight configurations, spending four seconds on each. The order was stereo bypass, half gain with monitoring, mono with monitoring, DeepFilterNet3, RNNoise, WebRTC, mute and 150% gain. The test alternated waveform and spectrum observers so that each configuration ran with both. It checked the active suppression method in the engine log and the actual monitoring state. Waveform checks required peaks and no spectrum. Spectrum checks required 72 bands. With suppression off, the strongest peak had to be within 2 Hz of 880 Hz unless muted. Mute required no peak and all 72 band levels at zero. The two builds ran sequentially.
 
-Each engine delivered 15,379,200 stereo frames to a recording client and reported zero missing and dropped frames at all 80 checks. At each check the most recent 100 ms had finite samples in range. Mono produced identical channels and mute produced silence. With suppression off the test checked channel amplitudes from RMS times √2 and measured both frequencies on each channel by projecting onto sine and cosine waves. It allowed 0.006 absolute amplitude error in stereo and at most 0.008 at the opposite frequency. Mono required 0.06 at 440 Hz and 0.11 at 880 Hz within 0.008.
+At the last check the recording client had received 15,379,200 stereo frames from the base and 15,384,000 from the port. The difference is one 100 ms read. Each step waited four seconds of wall time and the reader ran during the checks, so the total was not fixed. Both engines reported zero missing and dropped frames at all 80 checks. At each check the most recent 100 ms had finite samples in range. Mono produced identical channels and mute produced silence. With suppression off the test checked channel amplitudes from RMS times √2 and measured both frequencies on each channel by projecting onto sine and cosine waves. It required less than 0.006 absolute amplitude error in stereo and less than 0.008 at the opposite frequency. Mono required 0.06 at 440 Hz and 0.11 at 880 Hz within 0.008.
+
+During the suppression steps we compared the median of the ten final amplitude readings per channel (RMS × √2). The largest difference between builds was 0.00012 of full scale, on the right channel with RNNoise. Both DeepFilterNet3 builds silenced the steady tones. These particular signals test live switching. The speech comparisons above give a more representative measure of noise reduction.
 
 The base held eight open file descriptors at every check. The port used 16 without monitoring and 24 with it. That count returned to 16 after each cycle. The port uses separate PulseAudio connections for each stream.
 
@@ -121,10 +137,10 @@ Memory is the final working set on Windows and resident size on macOS. CPU is to
 
 | Host | Ready, ms | CPU time over first 2 s after report, ms | Next 10 s CPU | Resident, MiB |
 | --- | ---: | ---: | ---: | ---: |
-| [Windows](measurements/windows-start.csv) | 53.72 → 32.00 | 15.63 → 7.81 | 0.51% → 0.72% | 13.14 → 12.59 |
-| [macOS](measurements/macos-start.csv) | 128.78 → 80.62 | 40 → 80 | 0.53% → 0.75% | 42.33 → 40.84 |
+| [Windows](measurements/windows-start.csv) | 30.28 → 20.98 | 0 → 0 | 0.47% → 0.45% | 13.14 → 12.61 |
+| [macOS](measurements/macos-start.csv) | 110.53 → 65.38 | 40 → 90 | 0.35% → 0.53% | 42.34 → 40.98 |
 
-Each cell shows base → Blood. Times and memory are medians. Windows private memory changed from 2.07 to 4.48 MiB. Both engines reported disconnected devices sooner after the port. The running cost rose by about 0.2 percentage points of one logical CPU on each host. The port skips a full Windows property scan when the OS confirms a cable is absent. If the endpoint is present or the query is inconclusive it still enumerates and classifies the endpoints.
+Each cell shows base → Blood. Times and memory are medians. Windows private memory changed from 2.07 to 4.49 MiB. Both engines reported disconnected devices sooner after the port. The running cost rose by about 0.18 percentage points of one logical CPU on the Mac. On Windows the second run measured a 0.02 percentage point decrease. The first run measured a 0.21 point increase, so the direction of the Windows change is uncertain. A zero median for initial CPU time means the process counter did not advance in most samples. The port skips a full Windows property scan when the OS confirms a cable is absent. If the endpoint is present or the query is inconclusive it still enumerates and classifies the endpoints.
 
 ## Executable size
 
@@ -132,9 +148,9 @@ On-disk MiB of the [release executables](measurements/executables.csv) including
 
 | Host | Base engine | Blood engine | Base mixer | Blood mixer | Base total | Blood total | Change |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Windows | 8.95 | 6.20 | 20.75 | 7.51 | 29.70 | 13.70 | -53.9% |
+| Windows | 8.94 | 6.19 | 20.73 | 7.51 | 29.67 | 13.71 | -53.8% |
 | macOS | 9.28 | 6.31 | 16.79 | 7.88 | 26.07 | 14.18 | -45.6% |
-| Linux | 13.05 | 5.90 | 36.88 | 14.17 | 49.93 | 20.06 | -59.8% |
+| Linux | 13.07 | 5.90 | 36.88 | 14.17 | 49.94 | 20.07 | -59.8% |
 
 ## Desktop compatibility
 
@@ -156,13 +172,19 @@ The [resampling check](../installer/linux/test-route.py) ran both versions with 
 
 In a separate PipeWire test a 750 Hz tone played through the selected input while the headphones, microphone and both ends of the virtual cable were removed and restored in turn. The signal returned to the selected headphones, including when the microphone came back in mono. The test also attempted to select the default speaker as the virtual output. Every sample recorded on the speaker during the test was zero.
 
-Running the 0.1.6 mixer with the 0.1.7-snapshot.1 engine and then reversing the combination preserved the waveform and correctly blocked automatic adjustment. Choosing **Preferences → Restart** loaded the matching engine and restored room capture. The settings file stayed byte-identical. This was a separate exercise of the actual Linux binaries.
+Running the 0.1.6 mixer with the 0.1.7-snapshot.1 engine and then reversing the combination preserved the waveform and correctly blocked automatic adjustment. Choosing **Preferences → Restart** loaded the matching engine and restored room capture. The settings file stayed byte-identical. Both Linux engines released their lock at shutdown. With the external observer still present, 0.1.6 left the last status file on disk. The new engine removed it. The mixer checks report freshness and the engine lock separately.
+
+The [queue tests](../tests/transport.c) use a virtual clock to drive the capture and playback callbacks independently. The initial implementation could run out of audio at startup for a 2,048-frame microphone feeding 128-frame playback. It could also fill the queue in the opposite direction. The revised code starts within a buffer where necessary and accounts for the time since the last input burst. With oversized periods the queue may retain up to 200 ms of audio while both ends are active. The stalled-device deadline is still 100 ms. Each live output allocates 75 KiB more queue storage than in the first round.
+
+The committed test covers 400 combinations of periods, phases and monitoring, plus six two-minute simulations with 100 ppm clock offsets. A separate Windows sweep used 25 periods from 64 through 4,096 frames at three phases for both paths. All 3,750 twelve-second simulations and 726 two-minute drift simulations passed. A simulated 15.625 ms Windows timer tick caused missing or dropped frames in 176 of 1,875 five-second cases. Repeating the same cases with the [performance counter conversion](../platform/audio.c) reduced this to zero. The original tick source advanced in 15 or 16 ms jumps on this Windows host. The Windows queue test now feeds consecutive millisecond steps through the actual counter conversion. The sweep tests simulated callbacks. It does not measure a physical cable.
 
 Windows checks included enumeration of eight endpoints, 200 alternating probes of active and absent IDs, MSI extraction, and launch of its payload. No supported Windows virtual cable was connected.
 
-[The Intel Mac package test](https://github.com/orvia-audio/orvia/actions/runs/52279839161/job/161678017709) installed two temporary BlackHole devices, injected a 440 Hz signal into the 16-channel device and recorded the 2-channel receiver. Changing gain from 100% to 50% changed the measured amplitude from 0.24991 to 0.12497. The test reported a ratio of 0.5000 and removed both drivers. It used no physical input.
+[The Intel Mac package test](https://github.com/orvia-audio/orvia/actions/runs/52294811272/job/161727783867) temporarily loaded two BlackHole devices, injected a 440 Hz signal into the 16-channel device and recorded both the input and the 2-channel receiver. With the gain at 100% and 50%, accepted recordings measured 0.24994 and 0.12496 on both output channels, a ratio of 0.5000. In this run, each accepted recording passed all four two-second windows on each channel. The test verified removal of both drivers.
 
-The hosted Apple silicon job in that run could not acquire a runner. The ARM archive from that run matched its published SHA-256 digest. The disk image with SHA-256 `1ce194977525b0607a9d7baf0718b6e9eca6602c440e24d80ab770cac595a20d` was tested separately on an M1 Pro. Both executables passed architecture, minimum OS and ad hoc signing checks. The packaged launch, duplicate activation, profile migration and shutdown tests passed. A local build forcing the macOS 13 synchronization fallback passed on that Mac as well. A physical macOS 13 installation is still untested. Virtual routes and offline PCM comparisons do not measure hardware microphone latency.
+The hosted Mac did have glitches. The first 50% take registered 2,202 missing engine frames, with a 95 ms interval between two probe polls. A new full take passed. A [second Intel run at the same revision](https://github.com/orvia-audio/orvia/actions/runs/52294808059/job/161727654875) measured a 0.4997 ratio. At half gain, the source had four clean windows per channel and the receiver had three. The engine counter reached 2,481 missing frames and the probe observed a 100 ms polling interval. An [earlier run](https://github.com/orvia-audio/orvia/actions/runs/52293238137/job/161722501865) exhausted all three takes with gaps already present in the source. [The test rules](testing.md#macos) retain the failed measurements and require a complete passing take at each gain. The checks establish routing and gain behavior. They cannot isolate the cause of each gap or establish uninterrupted delivery on every host.
+
+[The hosted Apple silicon test](https://github.com/orvia-audio/orvia/actions/runs/52294811272/job/161732133862) ran the native suite, exercised the older synchronization fallback and launched the packaged app. The same ARM artifact matched its published ZIP digest. The DMG with SHA-256 `eb39a7b281945da3b894491bdb5e4313ccde655e9c3b1fbc59784b62316fcf23` was tested on a physical M1 Pro, including ad hoc signing, architecture, minimum OS, duplicate activation, profile migration and shutdown. The fallback passed on that Mac too. A physical macOS 13 installation is still untested. Virtual routes and offline PCM comparisons do not measure hardware microphone latency.
 
 ## Reproduce the checks
 
@@ -189,6 +211,11 @@ Use `--rounds 20 --pin 4` on the Windows test machine. The Linux run used `--rou
 ```sh
 xvfb-run -a dbus-run-session -- python3 bench/route.py "$BASE_ENGINE" /usr/bin/orvia-engine --rounds 4 --output hidden.json
 xvfb-run -a dbus-run-session -- python3 bench/route.py "$BASE_ENGINE" /usr/bin/orvia-engine --rounds 4 --mixer --modes deepfilternet3 --output visible.json
+xvfb-run -a dbus-run-session -- python3 bench/controls.py /usr/bin/orvia-engine --reference "$BASE_ENGINE" --cycles 10 --output controls.csv
 ```
+
+The [control test](../bench/controls.py) writes a new CSV and refuses to overwrite an existing file. Omit `--reference` to check the new engine alone. Allow about five and a half minutes per engine for ten cycles. The test uses an isolated graph. It checks the most recent 100 ms of synthetic audio at each step and writes only summary values to disk.
+
+To repeat the version mismatch check, keep the two executable pairs in separate directories and use an isolated Linux profile and [test microphone](../installer/linux/test-route.py). Start one engine and wait for a streaming report. Open the mixer from the other directory. Check that starting automatic suppression setup creates no recording stream or audition file. Restart the engine from Preferences and check that the new PID reports the mixer's version and receives audio. Reopen the mixer and confirm that setup now opens a capture stream. Compare the settings bytes before and after the restart, then repeat with the directories reversed.
 
 For the disconnected-engine results, use PowerShell 7.4+ with `./bench/engine.ps1 -Reference $BaseEngine -Candidate $CandidateEngine` on Windows, or `python3 bench/engine-macos.py "$BASE_ENGINE" "$CANDIDATE_ENGINE" --output startup.json` on macOS. These runs never need an active microphone. The Windows script reads working set and private bytes from the process. The macOS script reads RSS in KiB.

@@ -20,7 +20,14 @@ uint64_t audio_ticks(void) {
     if (ORVIA_TEST_TIME) return ORVIA_TEST_TIME;
 #endif
 #ifdef _WIN32
-    return GetTickCount64();
+    // The system tick can be coarser than an entire processor block.
+    // Split the seconds off before scaling to avoid a long-uptime overflow.
+    LARGE_INTEGER counter, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    const uint64_t ticks = (uint64_t)counter.QuadPart;
+    const uint64_t hz = (uint64_t)frequency.QuadPart;
+    return (ticks/hz)*1000 + (ticks%hz)*1000/hz;
 #else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);

@@ -12,10 +12,13 @@
 #include <errno.h>
 #endif
 
-enum { BLOCK = 480 };
+enum { BLOCK = 480, FRAMES_PER_MS = BLOCK/10, STALL_MS = 100 };
 _Static_assert(sizeof(Frame) == 8 && ATOMIC_LLONG_LOCK_FREE == 2, "real-time queue requires lock-free counters");
 
 uint64_t audio_ticks(void) {
+#ifdef ORVIA_TEST_TIME
+    if (ORVIA_TEST_TIME) return ORVIA_TEST_TIME;
+#endif
 #ifdef _WIN32
     return GetTickCount64();
 #else
@@ -135,6 +138,9 @@ static size_t enqueue(Stream *s, const void *src, size_t count, unsigned channel
         read_frames(s->pcm,tail,n-first,channels);
     }
     if (s->times) {
+        // Record the first complete block as it arrived at the device.
+        // A delayed worker may already have several callbacks waiting.
+        if (s->input && w<BLOCK && w+n>=BLOCK) s->initial_frames=w+n;
         for (size_t i=0; i<first; ++i) s->times[start+i]=now;
         for (size_t i=0; i<n-first; ++i) s->times[i]=now;
     }
@@ -149,14 +155,14 @@ void audio_capture(Stream *s, const void *in, size_t n, unsigned channels) {
     if (!n || !channels) return;
     const uint64_t now = audio_ticks();
     atomic_store_explicit(&s->last,now,memory_order_relaxed);
+    if (s->monitor && !s->monitor->initial_frames) s->monitor->initial_frames=n;
     enqueue(s->monitor ? s->monitor : s,in,n,channels,now);
 }
 
-// Both halves of a live route impose the same age limit. Only the
-// consumer advances r, and new timestamps are published with written.
-static uint64_t discard_stale(Stream *s, uint64_t r, uint64_t w, uint64_t now) {
+// Only the consumer advances r. The producer publishes timestamps with written.
+static uint64_t discard_stale(Stream *s, uint64_t r, uint64_t w, uint64_t now, size_t age_ms) {
     uint64_t first = r;
-    while (r < w && now > s->times[r%s->capacity]+100) ++r;
+    while (r < w && now > s->times[r%s->capacity]+age_ms) ++r;
     if (r != first) atomic_fetch_add_explicit(&s->dropped,r-first,memory_order_relaxed);
     return r;
 }
@@ -178,6 +184,7 @@ static void write_frames(char *out, const Frame *src, size_t n, unsigned channel
 void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
     if (!n || !channels) return;
     const uint64_t now = audio_ticks();
+    const uint64_t previous = atomic_load_explicit(&s->last,memory_order_relaxed);
     atomic_store_explicit(&s->last,now,memory_order_relaxed);
     uint64_t r = atomic_load_explicit(&s->read,memory_order_relaxed);
     const uint64_t w = atomic_load_explicit(&s->written,memory_order_acquire);
@@ -193,20 +200,53 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
         atomic_store_explicit(&s->read,r+take,memory_order_release);
         return;
     }
-    // Bound latency after a stalled endpoint. Re-prime with three blocks in
-    // reserve, then slowly follow the independent capture/playback clocks.
+    // Keep three blocks in reserve for normal periods. An oversized pair of
+    // periods may span more than 100 ms even when both clocks are on time.
+    // Allow that delay only while *both* endpoints keep delivering callbacks.
+    const size_t period = w>r ? s->initial_frames : 0;
+    const size_t reserve = period>2*BLOCK ? period+BLOCK : 3*BLOCK;
+    const size_t margin = 2*FRAMES_PER_MS;
+    const size_t goal = n+reserve+margin < s->capacity-margin ?
+                        n+reserve+margin : s->capacity-margin;
+    const size_t span_ms = (goal+2*BLOCK < s->capacity ? goal+2*BLOCK : s->capacity)/FRAMES_PER_MS;
+    size_t age_ms = STALL_MS;
+    if (span_ms>STALL_MS && now<=previous+STALL_MS && w>r &&
+        now<=s->times[(w-1)%s->capacity]+STALL_MS) age_ms=span_ms;
     const uint64_t old = r;
-    r = discard_stale(s,r,w,now);
+    r = discard_stale(s,r,w,now,age_ms);
     if (old != r) {
         s->phase = 0;
         s->playing = 0;
     }
-    const size_t target = n+3*BLOCK+1 < s->capacity ? n+3*BLOCK+1 : s->capacity;
+    const int long_period = n>2*BLOCK || period>2*BLOCK;
+    const size_t target = n+3*BLOCK+1;
     size_t done = 0;
-    if (s->playing || w-r >= target) {
+    int ready = w-r >= target;
+    // A long capture period can deliver several processor blocks at once.
+    // Waiting for another entire playback callback can then overflow the
+    // queue. Start partway through the first callback, using its already
+    // silent prefix to cover the rest of the required delay.
+    if (!s->playing && w>r && long_period) {
+        const uint64_t first = s->times[r%s->capacity];
+        const uint64_t elapsed = period+(now>first ? now-first : 0)*FRAMES_PER_MS;
+        done = elapsed<goal ? goal-elapsed : 0;
+        ready = done<n && n-done<w-r;
+        if (!ready) done=0;
+        // Leading silence is free only on the very first start.
+        if (done && atomic_load(&s->started))
+            atomic_fetch_add_explicit(&s->missing,done,memory_order_relaxed);
+    }
+    if (s->playing || ready) {
         s->playing = 1;
         atomic_store(&s->started,true);
         double drift = ((double)(w-r)-target)/(800.0*target);
+        if (long_period && w>r) {
+            // Include time since the most recent input burst. Otherwise the
+            // variation within a period looks like independent clock drift.
+            const uint64_t latest = s->times[(w-1)%s->capacity];
+            const uint64_t ahead = w-r+(now>latest ? now-latest : 0)*FRAMES_PER_MS;
+            drift = ((double)ahead-goal)/(800.0*4*BLOCK);
+        }
         double step = 1.0+fmax(-0.003,fmin(0.003,drift));
         while (done<n && r+1<w) {
             Frame a=s->pcm[r%s->capacity], b=s->pcm[(r+1)%s->capacity];
@@ -249,7 +289,7 @@ uint64_t orvia_audio_open(const char *id, size_t size, uint32_t input,
     s->input=input;
     s->live=live;
     s->monitor=(Stream*)monitor;
-    s->capacity=monitor ? 1 : live ? BLOCK*10 : input ? BLOCK*1000 : BLOCK*100;
+    s->capacity=monitor ? 1 : live ? (input ? BLOCK*10 : BLOCK*20) : input ? BLOCK*1000 : BLOCK*100;
     s->pcm=calloc(s->capacity,sizeof(Frame));
     if (live) s->times=calloc(s->capacity,sizeof(uint64_t));
     if (input && !monitor) s->wake=new_wake();
@@ -275,7 +315,7 @@ uint64_t orvia_audio_pull(uint64_t ptr, void *buf, size_t len, uint32_t wait) {
         atomic_store_explicit(&s->waiting,false,memory_order_release);
         w = atomic_load_explicit(&s->written,memory_order_acquire);
     }
-    if (s->times) r = discard_stale(s,r,w,audio_ticks());
+    if (s->times) r = discard_stale(s,r,w,audio_ticks(),STALL_MS);
     if (w-r<n) n=wait ? 0 : w-r;
     size_t first = s->capacity-r%s->capacity;
     if (first>n) first=n;
@@ -288,6 +328,15 @@ uint64_t orvia_audio_pull(uint64_t ptr, void *buf, size_t len, uint32_t wait) {
 uint64_t orvia_audio_push(uint64_t ptr, const void *buf, size_t len) {
     Stream *s = (Stream*)ptr;
     return s && !s->input && len && len%2==0 ? enqueue(s,buf,len/2,2,audio_ticks()) : 0;
+}
+
+uint64_t orvia_audio_forward(uint64_t input, uint64_t output, const void *buf, size_t len) {
+    Stream *source=(Stream*)input, *dest=(Stream*)output;
+    if (!source || !source->input || !source->initial_frames || !dest || dest->input || !dest->live) return 0;
+    // The producer publishes this once, with the first release of written.
+    // Include the tail that did not yet make a complete processor block.
+    if (!dest->initial_frames) dest->initial_frames=source->initial_frames;
+    return orvia_audio_push(output,buf,len);
 }
 
 uint64_t orvia_audio_counter(uint64_t ptr, uint32_t kind) {

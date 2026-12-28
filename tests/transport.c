@@ -1,5 +1,7 @@
 // Exercise the real queue without opening an OS endpoint. Compile this file
 // on its own, including the implementation for deterministic time injection.
+static unsigned long long simulated_ms;
+#define ORVIA_TEST_TIME simulated_ms
 #include "../platform/audio.c"
 #include <assert.h>
 #include <stdio.h>
@@ -117,10 +119,10 @@ static void capture_deadline(void) {
     assert(enqueue(s,NULL,20,2,899)==20);
     assert(enqueue(s,NULL,11,2,900)==11);
     assert(enqueue(s,NULL,15,2,901)==15);
-    uint64_t next = discard_stale(s,first,atomic_load(&s->written),1000);
+    uint64_t next = discard_stale(s,first,atomic_load(&s->written),1000,STALL_MS);
     assert(next == first+20);
     assert(atomic_load(&s->dropped)==20);
-    assert(discard_stale(s,next,atomic_load(&s->written),1001)==first+31);
+    assert(discard_stale(s,next,atomic_load(&s->written),1001,STALL_MS)==first+31);
     orvia_audio_close((uint64_t)s);
 }
 
@@ -131,7 +133,8 @@ static void live_route(void) {
     enum { period=371, target=period+3*BLOCK+1 };
     Frame in[target], rendered[2400];
     for (size_t i=0; i<target; ++i) in[i]=sample(i);
-    audio_capture(mic,in,target-1,2);
+    audio_capture(mic,in,2*BLOCK,2);
+    audio_capture(mic,in+2*BLOCK,target-1-2*BLOCK,2);
     audio_playback(out,rendered,period,2);
     assert(!atomic_load(&out->started) && !orvia_audio_counter(h,1));
     for (int i=0; i<period; ++i) assert(!rendered[i].left && !rendered[i].right);
@@ -157,32 +160,121 @@ static void live_route(void) {
     orvia_audio_close(h);
 }
 
-// Devices deliver their own periods. The worker consumes only complete
-// 10 ms blocks, even when neither end of a callback aligns with a block.
-static void device_periods(void) {
-    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048};
-    Frame signal[2048], rendered[2048], block[BLOCK];
-    for (size_t i=0; i<2048; ++i) signal[i]=(Frame){.25f,-.5f};
-    for (size_t k=0; k<sizeof(periods)/sizeof(periods[0]); ++k) {
-        size_t n=periods[k];
-        Stream *in=open_stream(1,1,NULL), *out=open_stream(0,1,NULL);
-        uint64_t mic=(uint64_t)in, cable=(uint64_t)out;
-        for (size_t i=0; i<200; ++i) {
-            audio_capture(in,signal,n,2);
-            while (orvia_audio_counter(mic,3)>=BLOCK) {
+// Advance a virtual clock to the next capture or playback callback.
+// The first output may have a silent prefix. Once started, every sample
+// must arrive, even when the two devices have different periods.
+static void run_periods(size_t a, size_t b, size_t phase, int monitor, int drift) {
+    Frame signal[4096], rendered[4096], block[BLOCK];
+    for (size_t i=0; i<4096; ++i) signal[i]=(Frame){.25f,-.5f};
+    simulated_ms=1000;
+    Stream *out=open_stream(0,1,NULL), *in=open_stream(1,1,monitor ? out : NULL);
+    uint64_t mic=(uint64_t)in, cable=(uint64_t)out;
+    size_t capture=a, playback=phase ? phase : b;
+    size_t nominal=playback;
+    const size_t end=(drift ? 120 : 3)*48000;
+    int audible=0;
+    while (capture<=end || playback<=end) {
+        if (capture<=playback) {
+            simulated_ms=1000+capture/48;
+            audio_capture(in,signal,a,2);
+            while (!monitor && orvia_audio_counter(mic,3)>=BLOCK) {
                 assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
-                assert(orvia_audio_push(cable,block,2*BLOCK)==BLOCK);
+                assert(orvia_audio_forward(mic,cable,block,2*BLOCK)==BLOCK);
             }
-            audio_playback(out,rendered,n,2);
-            if (atomic_load(&out->started))
-                assert(!memcmp(signal,rendered,n*sizeof(Frame)));
+            capture+=a;
+        } else {
+            simulated_ms=1000+playback/48;
+            audio_playback(out,rendered,b,2);
+            size_t i=0;
+            if (!audible) {
+                while (i<b && !rendered[i].left && !rendered[i].right) ++i;
+                if (i<b) {
+                    assert(playback+i<=(a<=2048 && b<=2048 ? 4800 : 9600));
+                    audible=1;
+                }
+            }
+            assert(!memcmp(rendered+i,signal,(b-i)*sizeof(Frame)));
+            nominal+=b;
+            playback=nominal;
+            if (drift>0) playback+=nominal/10000; // 100 ppm slower
+            if (drift<0) playback-=nominal/10000;
         }
-        assert(atomic_load(&out->started));
-        assert(!orvia_audio_counter(cable,1) && !orvia_audio_counter(cable,2));
-        assert(!orvia_audio_counter(mic,2) && orvia_audio_counter(mic,3)==200*n%BLOCK);
-        orvia_audio_close(mic);
-        orvia_audio_close(cable);
     }
+    assert(audible && atomic_load(&out->started));
+    assert(!orvia_audio_counter(cable,1) && !orvia_audio_counter(cable,2));
+    assert(!orvia_audio_counter(mic,2));
+    if (!monitor) assert(orvia_audio_counter(mic,3)==(capture-a)%BLOCK);
+    orvia_audio_close(mic);
+    orvia_audio_close(cable);
+    simulated_ms=0;
+}
+
+static void device_periods(void) {
+    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048, 3072, 4096};
+    for (size_t i=0; i<sizeof(periods)/sizeof(periods[0]); ++i)
+        for (size_t j=0; j<sizeof(periods)/sizeof(periods[0]); ++j)
+            for (int monitor=0; monitor<2; ++monitor) {
+                run_periods(periods[i],periods[j],0,monitor,0);
+                run_periods(periods[i],periods[j],periods[j]/2,monitor,0);
+            }
+    for (int drift=-1; drift<=1; drift+=2) {
+        run_periods(2048,512,170,0,drift);
+        run_periods(512,4096,1365,0,drift);
+        run_periods(4096,3968,1322,1,drift);
+    }
+}
+
+static void resume_large_period(void) {
+    enum { frames=1920 };
+    Frame signal[frames], rendered[frames];
+    for (size_t i=0; i<frames; ++i) signal[i]=(Frame){.5f,.5f};
+    simulated_ms=1000;
+    Stream *out=open_stream(0,1,NULL), *in=open_stream(1,1,out);
+    const uint64_t h=(uint64_t)out;
+    for (int pass=0; pass<2; ++pass) {
+        uint64_t before=orvia_audio_counter(h,1);
+        audio_capture(in,signal,frames,2);
+        simulated_ms+=40;
+        audio_playback(out,rendered,frames,2);
+        size_t prefix=0;
+        while (prefix<frames && !rendered[prefix].left) ++prefix;
+        assert(prefix && prefix<frames);
+        assert(!memcmp(rendered+prefix,signal,(frames-prefix)*sizeof(Frame)));
+        assert(orvia_audio_counter(h,1)-before==(pass ? prefix : 0));
+        simulated_ms+=120;
+        audio_playback(out,rendered,frames,2);
+        assert(!out->playing && !orvia_audio_counter(h,3));
+    }
+    orvia_audio_close((uint64_t)in);
+    orvia_audio_close(h);
+    simulated_ms=0;
+}
+
+static void stalled_large_period(int stalled_input) {
+    enum { frames=4096 };
+    Frame signal[frames], rendered[frames];
+    for (size_t i=0; i<frames; ++i) signal[i]=(Frame){.25f,.25f};
+    simulated_ms=1000;
+    Stream *out=open_stream(0,1,NULL), *in=open_stream(1,1,out);
+    const uint64_t h=(uint64_t)out;
+    audio_capture(in,signal,frames,2);
+    if (stalled_input) {
+        simulated_ms+=85;
+        audio_playback(out,rendered,frames,2);
+        assert(out->playing);
+        simulated_ms+=85;
+    } else {
+        simulated_ms+=120;
+        audio_capture(in,NULL,frames,2); // Fresh input must not keep older samples alive.
+    }
+    size_t old=orvia_audio_counter(h,3)-(stalled_input ? 0 : frames);
+    assert(old);
+    audio_playback(out,rendered,frames,2);
+    assert(orvia_audio_counter(h,2)==old);
+    for (size_t i=0; i<frames; ++i) assert(!rendered[i].left && !rendered[i].right);
+    orvia_audio_close((uint64_t)in);
+    orvia_audio_close(h);
+    simulated_ms=0;
 }
 
 static void replay(void) {
@@ -274,6 +366,9 @@ int main(void) {
     capture_deadline();
     live_route();
     device_periods();
+    resume_large_period();
+    stalled_large_period(0);
+    stalled_large_period(1);
     replay();
     simultaneous_transfer();
     assert(active==0);

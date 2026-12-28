@@ -8,6 +8,7 @@ pub shareable extern service Audio {
     fn close(stream: u64) = "orvia_audio_close"
     fn pull(stream: u64, mut samples: [f32], wait: u32) -> u64 = "orvia_audio_pull"
     fn push(stream: u64, samples: [f32]) -> u64 = "orvia_audio_push"
+    fn forward(input: u64, output: u64, samples: [f32]) -> u64 = "orvia_audio_forward"
     fn counter(stream: u64, which: u32) -> u64 = "orvia_audio_counter"
 }
 

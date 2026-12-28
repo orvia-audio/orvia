@@ -117,7 +117,7 @@ fn process(input: u64, output: u64, shared: std.sync.Mutex<Exchange>) needs { de
         }
         current = c
         let levels = processor.process(mut block,request.meters)
-        let _ = desktop.Audio.push(output,block)
+        let _ = desktop.Audio.forward(input,output,block)
         let stamp = std.perf.now_ns()
         shared.with { mut e => e.accept(request,block,levels,stamp) }
     }

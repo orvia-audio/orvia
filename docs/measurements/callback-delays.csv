@@ -1,0 +1,17 @@
+late_callback,delay_ms,cases,previous_clean,revised_clean,recovered,new_failures
+capture,5,1152,1150,1152,2,0
+capture,10,960,939,952,13,0
+capture,15,960,781,798,17,0
+capture,20,864,542,559,17,0
+capture,25,768,396,403,7,0
+capture,30,768,334,341,7,0
+capture,35,768,273,276,3,0
+capture,40,672,205,207,2,0
+playback,5,1152,1152,1152,0,0
+playback,10,960,960,960,0,0
+playback,15,960,936,936,0,0
+playback,20,864,768,768,0,0
+playback,25,768,516,576,60,0
+playback,30,768,440,576,136,0
+playback,35,768,301,414,113,0
+playback,40,672,144,207,63,0

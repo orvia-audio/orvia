@@ -1,0 +1,150 @@
+namespace orvia
+fn frame(mut panel: Panel, mut scene: ui.Scene<Msg>, mut sh: ui.Window, mut events: [ui.engine.HostEvent; 32], chart: ui.Id) -> bool
+        needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, desktop.Audio, desktop.Shell, Storage } {
+    let now = std.perf.now_ns()
+    if panel.fixture == "" && now >= panel.last_poll {
+        panel.last_poll = now+200000000
+        if !panel.test_only && desktop.remove("${panel.dir}/close-window") { return false }
+        let show = !panel.test_only && desktop.remove("${panel.dir}/show-window")
+        if show { sh.set_visible(true) }
+        let visible = desktop.Shell.visible(if show { 1 } else { 0 }) != 0
+        panel.graph_visible = true
+        if scene.rect_of(chart) is .Some(rect) {
+            panel.graph_visible = rect.bottom() > 0.0 && rect.y < scene.vp().h
+        }
+        if panel.poll(now,visible,panel.busy()) || show { scene.invalidate() }
+    }
+    if panel.fixture == "" && panel.tick_audio(now) { scene.invalidate() }
+    if panel.drag is .Some(_) && now >= panel.next_write {
+        panel.flush(false)
+        scene.invalidate()
+    }
+    let messages = move panel.pending
+    panel.pending = []
+    for message in messages {
+        if panel.fixture == "" {
+            panel.action(message)
+            if message is .Choose { .. } | .Monitor && panel.picker is .Some(_) {
+                if panel.anchor.is_none() { panel.anchor = scene.focused() }
+                if scene.rect_of(panel.anchor) is .Some(rect) { panel.anchor_box = rect }
+            }
+        }
+        scene.invalidate()
+    }
+    let kind = scene.step_host_with(panel,mut sh,draw)
+    if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame()) {
+        let active = scene.wants_frame()
+        let _ = sh.present(mut scene,kind,active)
+    }
+    let wait = if scene.wants_frame_now() { 16u64 } else if panel.busy() { 40u64 } else { 80u64 }
+    if !sh.poll_inputs_with(wait,mut events,mut scene,mut panel,ui.OutlineText {},draw,on) { return false }
+    true
+}
+
+fn window(mut panel: Panel) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, desktop.Audio, desktop.Shell, Storage, Releases, std.tasks.Tasks, mix.Kernels } {
+    let height = if panel.fixture == "mixer-full" { 900.0f32 } else { 610.0f32 }
+    let title = if panel.fixture != "" { "Orvia snapshot" }
+        else if panel.test_only { "Orvia · Mic test" } else { "Orvia" }
+    let sh = ui.Window.open(830.0,height,title,.Light,.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if std.os.linux() {
+        if !sh.font(ui.FACE_USER,"Noto Sans CJK JP",0) {
+            let _ = sh.font(ui.FACE_USER,"Noto Sans JP",0)
+        }
+    }
+    let _ = sh.set_min_size(590.0,440.0)
+    let scene = ui.Scene.new<Msg>(830.0,height)
+    panel.started = std.perf.now_ns()
+    let chart = ui.key("layout").child("body").child("page-Mixer").child("panels").child("history")
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let requests = std.sync.Channel.new<bool>(1)
+    let responses = std.sync.Channel.new<Answer>(1)
+    scope {
+        let worker = fork { release_worker(requests,responses) }
+        while frame(mut panel,mut scene,mut sh,mut events,chart) {
+            if panel.poll_updates(requests,responses) { scene.invalidate() }
+            if panel.fixture != "" || !(panel.guide.stage is .Analyzing) { continue }
+            // The task owns the files until it joins. Keep serving events while
+            // analyzing and revoke the reading as soon as the user leaves.
+            let clips = panel.guide.clips
+            panel.guide.clips = [Clip {}; 3]
+            let mode = panel.guide.kind
+            let mono = panel.prefs.mixing == "average"
+            let active = true
+            let source = std.tasks.CancelSource.new()
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let worker = fork {
+                    let result = analyze(clips,mode,mono,source.token())
+                    done.store(true,.Release)
+                    result
+                }
+                while !done.load(.Acquire) {
+                    active = frame(mut panel,mut scene,mut sh,mut events,chart)
+                    if !active || !(panel.guide.stage is .Analyzing) { source.cancel(); break }
+                }
+                let result = std.tasks.Task.join_ok(move worker)
+                if active && panel.guide.stage is .Analyzing {
+                    panel.guide.clips = clips
+                    panel.analysis_result(result)
+                } else {
+                    for file in clips { Storage.close(file.file) }
+                }
+            }
+            let _ = std.sync.Atomic.into_inner(move done)
+            std.tasks.CancelSource.close(move source)
+            if !active { break }
+            scene.invalidate()
+        }
+        panel.flush()
+        panel.leave_audio()
+        panel.observe("",0)
+        scene.close()
+        std.sync.Channel.close(requests)
+        Releases.cancel()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move responses)
+    0
+}
+
+fn run() -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, desktop.Audio, desktop.Shell, Storage, Releases, std.tasks.Tasks, mix.Kernels }
+        fails { std.sys.IoError } {
+    let dir = desktop.data_dir()
+    if dir == "" { return 1 }
+    let test_only = false
+    for arg in std.os.args() { if arg == "--mic-test" { test_only = true } }
+    std.sys.Fs.make_dir_all(dir)?
+    let file = if test_only { "mic-test-window.lock" } else { "window.lock" }
+    let lock = std.sys.Fs.open("$dir/$file",.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let held = try { std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?; true } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { kind: .Other { code: 33 }, .. } => false
+        _ => ?
+    }
+    if !held {
+        if !test_only && !desktop.atomic("$dir/show-window","1") { return 1 }
+        return 0
+    }
+    let panel = Panel { dir: dir.clone(), test_only, devices: desktop.devices(), system_ja: desktop.Shell.japanese() != 0 }
+    if desktop.load(dir) is .Some(data) { panel.prefs = data.clone() }
+    else { panel.error = panel.t("Cannot load settings","設定を読み込めません") }
+    if test_only {
+        panel.page = .Mic
+        panel.open_test()
+    } else {
+        panel.updates = Updates.load(dir)
+        let _ = desktop.remove("$dir/close-window")
+        if !desktop.running(dir) { panel.start_engine() }
+    }
+    window(mut panel)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, desktop.Audio, desktop.Shell, Storage, Releases, std.tasks.PoolTasks, mix.Kernels } {
+        try { run()? } catch { std.sys.IoError { .. } => 1 }
+    }
+}

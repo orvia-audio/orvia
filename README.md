@@ -2,7 +2,7 @@
 
 Orvia is a desktop microphone mixer for Windows, macOS, and Linux. Reduce background noise and adjust gain locally, then choose which apps receive the original mic or the processed mix.
 
-![Orvia mixer with live input and filtered signal levels, channel controls, output gain, and headphone monitoring](assets/mixer.png)
+![Orvia mixer with signal history, DeepFilterNet3, channel controls, tone setup and headphone monitoring](tests/ui/snapshots/en/mixer-full.png)
 
 ## Features
 
@@ -36,4 +36,5 @@ Orvia checks for a new stable release when you open the mixer and once a day whi
 ## Development
 
 - [Build and test Orvia](docs/testing.md)
+- [Compare audio output, processing time and memory use](docs/performance.md)
 - [Contributing guidelines](CONTRIBUTING.md)

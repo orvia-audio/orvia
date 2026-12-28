@@ -1,0 +1,156 @@
+namespace orvia
+
+fn Panel.test_dir(s: Panel) -> str { "${s.dir}/mic-test" }
+
+fn Panel.open_test(mut s: Panel) needs { std.sys.Fs, Storage } {
+    s.mic_devices()
+    s.take.reset()
+    let path = latest(s.test_dir())
+    if path == "" { return }
+    let file = Storage.open(path,0)
+    if parse_clip(file) is .Some(take) {
+        s.take = take
+    } else {
+        Storage.close(file)
+        s.error = s.t("Cannot read the saved recording.","保存された録音を読み込めません。")
+    }
+}
+
+fn Panel.begin_take(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } {
+    if !s.streaming() || s.source is .None || s.busy() { return }
+    let .Some(st) = s.status else { return }
+    s.devices = desktop.devices()
+    let source = try desktop.find(s.devices.view_of(),.Receiver,s.source)
+    if source is .Ok(device) && s.capture.start(s.test_dir(),device,.Save) {
+        s.error = ""
+        s.route = st.message.clone()
+        s.engine_version = st.version.clone()
+    } else {
+        s.error = s.t("Cannot record from the virtual microphone.","仮想マイクから録音できません。")
+    }
+}
+
+fn Panel.same_source(s: Panel) -> bool {
+    s.status is .Some(st) && st.message == s.route && st.version == s.engine_version
+}
+
+fn Panel.finish_take(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } {
+    if !s.capture.active() { return }
+    if !s.same_source() {
+        s.capture.discard()
+        s.error = s.t("Audio route changed. Retake the recording.","音声経路が変わりました。録り直してください。")
+        return
+    }
+    if s.capture.finish(s.test_dir()) is .Some(take) {
+        s.take.reset()
+        s.take = take
+    } else {
+        s.error = s.t("Could not save the recording.","録音を保存できませんでした。")
+    }
+}
+
+fn Panel.play_audio(mut s: Panel, voice: Clip, room: Clip, tone: mix.Tone, recommended: bool) -> bool
+        needs { desktop.Audio } {
+    let devices = desktop.devices()
+    let .Ok(device) = try desktop.find(devices.view_of(),.Headphones,s.speaker) else { return false }
+    s.player.start(device,voice,room,tone,recommended)
+}
+
+fn Panel.primary(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } {
+    if s.capture.active() { s.finish_take() }
+    else if s.player.active() { s.player.stop() }
+    else if s.take.frames > 0 {
+        if s.play_audio(s.take,Clip {},mix.Tone {},false) { s.error = "" }
+        else { s.error = s.t("Check the playback device.","再生先を確認してください。") }
+    } else { s.begin_take() }
+}
+
+fn Panel.busy(s: Panel) -> bool { s.guide.busy() || s.capture.active() || s.player.active() }
+
+fn Panel.tick_audio(mut s: Panel, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Storage, desktop.Audio } {
+    if s.guide.active() { return s.tick_guide(now) }
+    if s.capture.active() {
+        if !s.same_source() { s.finish_take(); return true }
+        let ready = s.capture.reader.ready()
+        let time = s.capture.draft.clip.frames/4800
+        if !s.capture.collect() {
+            s.capture.discard()
+            s.error = s.t("Microphone disconnected or stalled.","マイクから音声が届いていません。")
+            return true
+        }
+        if s.capture.reader.done { s.finish_take(); return true }
+        return ready != s.capture.reader.ready() || time != s.capture.draft.clip.frames/4800
+    }
+    if s.player.active() {
+        if !s.player.pump(now) {
+            s.player.stop()
+            s.error = s.t("Playback failed. Check the output device.","再生できません。再生先を確認してください。")
+        }
+        return !s.player.active()
+    }
+    false
+}
+
+fn Panel.leave_audio(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } {
+    if s.guide.active() {
+        s.end_guide()
+        s.guide = Guidance {}
+        return
+    }
+    s.finish_take()
+    s.player.stop()
+    s.take.reset()
+}
+
+fn speech_prompt(s: Panel, mut v: ui.View<Msg>, ready: bool) {
+    if !ready {
+        text(mut v,"measure",s.t("Measuring room level…","周囲の音量を測定中…"),14.0,MUTED)
+        v.describe_live_polite()
+        return
+    }
+    v.col("prompt",ui.Box.col(4.0)) { mut b =>
+        b.row("read",line(25.0)) { mut r => heading(mut r,.Mic,s.t("Read aloud","読み上げてください")) }
+        text(mut b,"numbers",s.t("“1　2　3　4　5”","「１　２　３　４　５」"),20.0,INK)
+        b.describe_live_polite()
+    }
+}
+
+fn mic_page(s: Panel, mut v: ui.View<Msg>) {
+    let recording = s.capture.active() || s.fixture == "mic-recording"
+    let playing = s.player.active() || s.fixture == "mic-playing"
+    let saved = s.take.frames > 0
+    let label = if recording { s.t("Stop recording","録音を停止") }
+        else if playing { s.t("Stop playback","再生を停止") }
+        else if saved { s.t("Play recording","録音を再生") }
+        else { s.t("Record","録音") }
+    let status = if recording { s.t("Recording","録音中") }
+        else if playing { s.t("Playing","再生中") }
+        else if saved { s.t("Recorded","録音済み") }
+        else { state_label(s) }
+    let can_record = s.streaming() && s.source is .Some(_)
+    let icon = if recording || playing { Glyph.Stop } else if saved { Glyph.Play } else { Glyph.Mic }
+    card(mut v,"test",12.0) { mut b =>
+        let separate = !s.test_only && b.width() < 690.0 && status.len() > 14
+        b.row("source",line(26.0)) { mut r =>
+            heading(mut r,.Mic,s.t("Virtual microphone","仮想マイク"))
+            gap(mut r)
+            if !separate { text(mut r,"live",status,14.0,MUTED) }
+        }
+        if separate { text(mut b,"live",status,14.0,MUTED) }
+        picker(s,mut b,.Source)
+        b.row("speaker",line(26.0)) { mut r => heading(mut r,.Headphones,s.t("Playback device","再生先")) }
+        picker(s,mut b,.Speaker)
+        rule(mut b,BORDER)
+        b.row("record",line(37.0)) { mut r =>
+            button(mut r,"primary",label,.Some(icon),true,.Primary,saved || can_record || recording)
+            let duration = if recording { s.capture.duration() } else { s.take.duration() }
+            text(mut r,"duration","${decimal(duration)} s",14.0,MUTED)
+            if saved {
+                gap(mut r)
+                button(mut r,"retake",s.t("Retake","録り直す"),.Some(.Refresh),false,
+                       .Retake(r.scope_id().child("primary")),can_record && !playing && !recording)
+            }
+        }
+        if recording { speech_prompt(s,mut b,s.capture.reader.ready()) }
+    }
+}

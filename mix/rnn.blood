@@ -1,0 +1,119 @@
+namespace mix
+
+// Six-decimal activation table used by the RNNoise model (see licenses/RNNoise.txt).
+const TANH_TABLE: [f32; 201] = [
+    0.000000, 0.039979, 0.079830, 0.119427, 0.158649, 0.197375, 0.235496, 0.272905, 0.309507,
+    0.345214, 0.379949, 0.413644, 0.446244, 0.477700, 0.507977, 0.537050, 0.564900, 0.591519,
+    0.616909, 0.641077, 0.664037, 0.685809, 0.706419, 0.725897, 0.744277, 0.761594, 0.777888,
+    0.793199, 0.807569, 0.821040, 0.833655, 0.845456, 0.856485, 0.866784, 0.876393, 0.885352,
+    0.893698, 0.901468, 0.908698, 0.915420, 0.921669, 0.927473, 0.932862, 0.937863, 0.942503,
+    0.946806, 0.950795, 0.954492, 0.957917, 0.961090, 0.964028, 0.966747, 0.969265, 0.971594,
+    0.973749, 0.975743, 0.977587, 0.979293, 0.980869, 0.982327, 0.983675, 0.984921, 0.986072,
+    0.987136, 0.988119, 0.989027, 0.989867, 0.990642, 0.991359, 0.992020, 0.992631, 0.993196,
+    0.993718, 0.994199, 0.994644, 0.995055, 0.995434, 0.995784, 0.996108, 0.996407, 0.996682,
+    0.996937, 0.997172, 0.997389, 0.997590, 0.997775, 0.997946, 0.998104, 0.998249, 0.998384,
+    0.998508, 0.998623, 0.998728, 0.998826, 0.998916, 0.999000, 0.999076, 0.999147, 0.999213,
+    0.999273, 0.999329, 0.999381, 0.999428, 0.999472, 0.999513, 0.999550, 0.999585, 0.999617,
+    0.999646, 0.999673, 0.999699, 0.999722, 0.999743, 0.999763, 0.999781, 0.999798, 0.999813,
+    0.999828, 0.999841, 0.999853, 0.999865, 0.999875, 0.999885, 0.999893, 0.999902, 0.999909,
+    0.999916, 0.999923, 0.999929, 0.999934, 0.999939, 0.999944, 0.999948, 0.999952, 0.999956,
+    0.999959, 0.999962, 0.999965, 0.999968, 0.999970, 0.999973, 0.999975, 0.999977, 0.999978,
+    0.999980, 0.999982, 0.999983, 0.999984, 0.999986, 0.999987, 0.999988, 0.999989, 0.999990,
+    0.999990, 0.999991, 0.999992, 0.999992, 0.999993, 0.999994, 0.999994, 0.999994, 0.999995,
+    0.999995, 0.999996, 0.999996, 0.999996, 0.999997, 0.999997, 0.999997, 0.999997, 0.999997,
+    0.999998, 0.999998, 0.999998, 0.999998, 0.999998, 0.999998, 0.999999, 0.999999, 0.999999,
+    0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999, 0.999999,
+    0.999999, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000,
+    1.000000, 1.000000, 1.000000,
+]
+
+fn rn_tanh(x: f32) -> f32 {
+    if x >= 8.0 { return 1.0 }
+    if x <= -8.0 { return -1.0 }
+    let i = (0.5+25.0*x.abs()).floor()
+    let t = x.abs()-0.04*i
+    let y = TANH_TABLE[i.to_u64()]
+    let a = y + t*(1.0-y*y)*(1.0-y*t)
+    if x < 0.0 { -a } else { a }
+}
+
+fn rn_probability(raw: f32) -> f32 { 0.5 + 0.5*rn_tanh(raw/512.0) }
+
+struct RnModel {
+    dct: [f32; 484]
+    window: [f32; 960]
+    blend: [f32; 400]
+    scale: f32
+}
+
+fn RnModel.load() -> RnModel {
+    let window = window960()
+    let norm = 0.0f32
+    for v in window { norm += v*v }
+    let dct = [0.0f32; 484]
+    for i in 0..22 {
+        for j in 0..22 {
+            let a = ((i.to_f64()+0.5)*j.to_f64()*f64.PI/22.0).cos().to_f32()
+            dct[i*22+j] = if j == 0 { a*0.5f32.sqrt() } else { a }
+        }
+    }
+    // The same linear weights are used by every band analysis and synthesis.
+    let blend = [0.0f32; 400]
+    for i in 0..21 {
+        let width = BAND[i+1]-BAND[i]
+        for j in 0..width { blend[BAND[i]+j] = j.to_f32()/width.to_f32() }
+    }
+    RnModel { dct, window, blend, scale: 1.0/norm }
+}
+
+fn RnModel.cosine(m: RnModel, x: [f32], mut y: [f32]) {
+    for i in 0..y.len() {
+        let sum = 0.0f32
+        for j in 0..22 { sum += x[j]*m.dct[j*22+i] }
+        y[i] = (sum.to_f64()*(2.0f64/22.0).sqrt()).to_f32()
+    }
+}
+
+fn dense(offset: u64, x: [f32], mut out: [f32], probability: bool) needs { Kernels } {
+    let n = out.len()
+    Kernels.project8(offset,n,offset+x.len()*n,x,mut out)
+    for v in mut out { v = if probability { rn_probability(v) } else { rn_tanh(v/256.0) } }
+}
+
+fn recurrent(offset: u64, x: [f32], mut hidden: [f32]) needs { Kernels } {
+    let n = hidden.len()
+    let width = n*3
+    let rec = offset+x.len()*width
+    let values = [0.0f32; 288]
+    Kernels.project8(offset,width,rec+n*width,x,mut values[..width])
+    Kernels.project8(rec,width,0,hidden,mut values[..2*n])
+    let reset = [0.0f32; 96]
+    for i in 0..n { reset[i] = hidden[i]*rn_probability(values[n+i]) }
+    Kernels.project8(rec+2*n,width,0,reset[..n],mut values[2*n..width])
+    for j in 0..n {
+        let z = rn_probability(values[j])
+        let h = (values[2*n+j]/256.0).max(0.0)
+        hidden[j] = z*hidden[j] + (1.0-z)*h
+    }
+}
+
+@derive(Copy)
+struct RnHistory {
+    vad: [f32; 24] = [0.0; 24]
+    noise: [f32; 48] = [0.0; 48]
+    denoise: [f32; 96] = [0.0; 96]
+}
+
+fn RnHistory.infer(mut h: RnHistory, features: [f32], mut gains: [f32]) needs { Kernels } {
+    // Each part starts with three bytes describing input, output and activation.
+    let a = [0.0f32; 90]
+    let b = [0.0f32; 114]
+    dense(3, features, mut a[..24], false)
+    recurrent(1038, a[..24], mut h.vad)
+    for i in 0..24 { a[24+i] = h.vad[i]; b[i] = h.vad[i] }
+    for i in 0..42 { a[48+i] = features[i]; b[72+i] = features[i] }
+    recurrent(4569, a, mut h.noise)
+    for i in 0..48 { b[24+i] = h.noise[i] }
+    recurrent(24588, b, mut h.denoise)
+    dense(85359, h.denoise, mut gains, true)
+}

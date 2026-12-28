@@ -19,50 +19,47 @@ jobs:
   build:
     runs-on: windows-2022
     env:
-      RUSTDOCFLAGS: -D warnings
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_CPU: generic
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Select the Rust toolchain
+      - name: Prepare the toolchain and packaging tools
+        shell: pwsh
         run: |
-          rustup toolchain install 1.93.1 --profile minimal --component clippy,rustfmt
-          rustup override set 1.93.1
-      - name: Check Rust formatting
-        run: cargo fmt --all --check
+          python tools/prepare.py --compiler
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Resolve-Path target/blood/bin).Path >> $env:GITHUB_PATH
+          dotnet tool install wix --version 4.0.6 --tool-path target/tools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Resolve-Path target/tools).Path >> $env:GITHUB_PATH
       - name: Read the distribution version
         id: distribution
         shell: pwsh
         run: |
-          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $version = python installer/distribution.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $app = $metadata.packages | Where-Object name -eq 'orvia'
-          "version=$($app.version)" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
           ./installer/test-product-version.ps1
-      - name: Lint all Rust targets
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test audio processing and documentation examples
-        run: cargo test --workspace --locked
-      - name: Test the pinned DeepFilterNet implementation
-        run: cargo test --locked -p dfn3_rs
-      - name: Build Rustdoc
-        run: cargo doc --workspace --no-deps --locked
-      - name: Install packaging tools
-        shell: pwsh
+      - name: Check Blood packages and native tests
         run: |
-          dotnet tool install wix --version 4.0.6 --tool-path target/tools
+          blood pkg fetch
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $name = 'cargo-about-0.9.3-x86_64-pc-windows-msvc'
-          $url = "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz"
-          Invoke-WebRequest $url -OutFile target/tools/about.tar.gz
-          $checksum = (Invoke-RestMethod "$url.sha256").Trim().Split(' ')[0]
-          if ((Get-FileHash target/tools/about.tar.gz).Hash -ne $checksum) { throw 'Archive checksum mismatch' }
-          tar -xf target/tools/about.tar.gz -C target/tools
-          (Resolve-Path target/tools).Path >> $env:GITHUB_PATH
-          (Resolve-Path "target/tools/$name").Path >> $env:GITHUB_PATH
+          blood --frozen test mix desktop engine orvia --release --engine native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          clang -std=c23 -Wall -Wextra -Werror -O2 tests/transport.c -o target/transport.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/transport.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          clang -std=c23 -Wall -Wextra -Werror -O2 tests/weights.c -o target/weights.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/weights.exe
       - name: Package Orvia for installed virtual cables
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           powershell -NoProfile -File installer\build.ps1
+      - name: Verify and launch the MSI payload
+        run: ./installer/test-package.ps1 -Msi dist/Orvia-${{ steps.distribution.outputs.version }}-windows-x64.msi
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Orvia-${{ steps.distribution.outputs.version }}-windows-x64

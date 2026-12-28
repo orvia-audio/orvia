@@ -30,23 +30,18 @@ try {
             "/Fo$work/device.obj","/Fe$work/orvia-device.exe","$PSScriptRoot/device.cpp",
             '/link','setupapi.lib','newdev.lib','cfgmgr32.lib')
     }
-    $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-    $app = $metadata.packages | Where-Object name -eq 'orvia'
-    $version = $app.version
-    $productVersion = & "$PSScriptRoot/product-version.ps1" -Version $version -Series $metadata.metadata.'windows-installer'.series
-    $appBuild = cargo build --workspace --locked --release --message-format=json-render-diagnostics |
-        ForEach-Object { $_ | ConvertFrom-Json } |
-        Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -eq $app.id }
-    if ($LASTEXITCODE -ne 0 -or !$appBuild) { throw "Application build did not produce icon resources" }
-    $icon = Join-Path $appBuild.out_dir 'orvia.ico'
-    Run cargo-about @('generate','--locked','-o',"$work/dependencies.txt","$PSScriptRoot/notices.hbs")
-    $notices = @("Orvia $version", (Get-Content LICENSE -Raw),
-        (Get-Content "$PSScriptRoot/DeepFilterNet-NOTICE.txt" -Raw -Encoding UTF8),
-        'Tabler Icons', (Get-Content "$root/assets/tabler/LICENSE" -Raw -Encoding UTF8),
-        'Microsoft Visual C++ Runtime, Copyright Microsoft Corporation. Distributed under the Visual Studio redistribution terms.',
-        (Get-Content "$work/dependencies.txt" -Raw -Encoding UTF8))
-    if ($WithTestDriver) { $notices += 'Orvia Audio driver', (Get-Content driver/LICENSE -Raw) }
-    [IO.File]::WriteAllText("$dist/THIRD-PARTY-NOTICES.txt", ($notices -join [Environment]::NewLine))
+    $metadata = @("$PSScriptRoot/distribution.py", '--notices', "$dist/THIRD-PARTY-NOTICES.txt")
+    if ($WithTestDriver) { $metadata += '--lab' }
+    $version = & python @metadata
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to read distribution metadata' }
+    # Each stable release and its preceding snapshots share an installer series.
+    $productVersion = & "$PSScriptRoot/product-version.ps1" -Version $version
+    $icon = "$work/orvia.ico"
+    $bin = New-Item -Type Directory -Force "$root/target/release"
+    Run python @('tools/prepare.py')
+    Run blood @('--frozen','build','engine.main','--opt','3','-o',"$bin/orvia-engine.exe")
+    Run blood @('--frozen','build','orvia.main','--opt','3','-o',"$bin/orvia.exe")
+    Run python @('installer/icon.py',$icon,"$bin/orvia-engine.exe","$bin/orvia.exe")
     $suffix = if ($WithTestDriver) { '-test' } else { '' }
     $name = "Orvia-$version-windows-x64$suffix.msi"
     $runtime = Get-Item "$env:VCToolsRedistDir/x64/Microsoft.VC*.CRT/vcruntime140.dll" | Select-Object -First 1

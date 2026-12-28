@@ -1,0 +1,93 @@
+namespace desktop
+
+fn absolute(key: str) -> str needs { std.sys.Env } {
+    let path = std.os.env(key) ?? ""
+    if std.path.OsPath.from_str(path).is_absolute() { path } else { "" }
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let app = absolute("LOCALAPPDATA")
+        if app == "" { return "" }
+        return "$app/Orvia"
+    }
+    if std.os.linux() {
+        let xdg = absolute("XDG_DATA_HOME")
+        if xdg != "" { return "$xdg/orvia" }
+    }
+    let home = absolute("HOME")
+    if home == "" { return "" }
+    if std.os.macos() { "$home/Library/Application Support/Orvia" }
+    else { "$home/.local/share/orvia" }
+}
+
+pub fn wall_ns() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { ns.to_u64() } else { 0 }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn modified(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    if stat.modified.ns > 0 { stat.modified.ns.to_u64() } else { 0 }
+}
+
+pub fn remove(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn atomic(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path,content)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+pub fn load(dir: str) -> Option<Settings> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$dir/settings.json")? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some(Settings {})
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    settings_from(text)
+}
+
+// A mic test can be a second process. Merge just the edited fields with
+// the latest on-disk settings under the same lock as all other writers.
+pub fn update(dir: str, edit: (mut Settings) -> bool) -> Option<Settings> needs { std.sys.Fs } {
+    let lock = try { std.sys.Fs.open("$dir/settings.lock",.ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock,.Exclusive)? } catch { std.sys.IoError { .. } => return .None }
+    let s = load(dir)?
+    if !edit(mut s) || !s.normalize() { return .None }
+    if !atomic("$dir/settings.json",std.json.encode<Settings>(s)) { return .None }
+    .Some(move s)
+}
+
+pub fn audition(dir: str) -> Option<Audition> needs { std.sys.Fs } {
+    let text = read("$dir/suppression-audition.json")
+    if text == "" { return .None }
+    try { .Some(std.json.decode<Audition>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn status(dir: str) -> Option<Status> needs { std.sys.Fs } {
+    let text = read("$dir/status.json")
+    if text == "" { return .None }
+    let s = try { std.json.decode<Status>(text)? } catch { std.json.Bad { .. } => return .None }
+    if s.signal.peaks.len() > 200 { return .None }
+    for point in s.signal.peaks { if point.len() != 2 { return .None } }
+    if s.spectrum is .Some(spec) { if spec.bands.len() != 72 { return .None } }
+    .Some(move s)
+}
+
+pub fn entries(dir: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let text = read("$dir/engine-log.json")
+    if text == "" { return [] }
+    std.json.decode<Vec<Entry>>(text) ?? []
+}
+
+pub fn recent(dir: str, name: str, now: u64) -> bool needs { std.sys.Fs } {
+    Stamp.from_ns(modified("$dir/$name")).recent(now,5000)
+}

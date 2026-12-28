@@ -1,0 +1,112 @@
+namespace orvia
+
+fn fixture(name: str, ja: bool) -> Panel {
+    let status = desktop.Status {
+        observed: desktop.Stamp {}
+        version: if name == "mic-standalone" || name == "preferences-mismatch" { "0.9.0" } else { "1.0.0" }
+        message: "Streaming"
+        monitoring: true
+        peak: 0.125
+    }
+    for i in 0..200 {
+        let delta = ((i%35).to_f32()-15.0).abs().to_u8()
+        let level = 12u8+delta+(i%9).to_u8()
+        status.signal.peaks.push([level,level-8])
+    }
+    status.signal.attenuation_db = .Some(8.0)
+    let spectrum = name.starts_with("mixer-spectrum")
+    if spectrum {
+        let spec = mix.Spectrum {}
+        if name != "mixer-spectrum-silent" {
+            spec.peak_hz = .Some(440)
+            for i in 0..72 {
+                let level = 5.0f32+(i%4).to_f32()
+                for peak in [[32.0f32,67.0f32],[39.0f32,49.0f32],[43.0f32,38.0f32],[12.0f32,22.0f32]] {
+                    level = level.max(peak[1]-6.0*(i.to_f32()-peak[0]).abs())
+                }
+                spec.bands[i] = level.to_u8()
+            }
+        }
+        status.spectrum = .Some(spec)
+    }
+    let s = Panel {
+        spectrum
+        band: if name == "mixer-spectrum-inspect" { .Some(32) } else { .None }
+        dir: ""
+        fixture: name.clone()
+        version: "1.0.0"
+        source: .Some("receive")
+        speaker: .Some("phones")
+        picker: if name == "devices-picker" { .Some(.Microphone) } else { .None }
+        status: .Some(status)
+        test_only: name == "mic-standalone"
+        prefs: desktop.Settings {
+            input: .Some("mic"), output: .Some("send"), receiver: .Some("receive"),
+            monitor: .Some("phones"), monitor_enabled: true, deep_filter_limit_db: 12,
+            language: if ja { "japanese" } else { "english" }
+        }
+        devices: [
+            desktop.Device { id: "mic", name: "Studio microphone", port: .Input },
+            desktop.Device { id: "usb", name: "USB microphone", port: .Input },
+            desktop.Device { id: "send", name: "Virtual cable input", port: .Output },
+            desktop.Device { id: "receive", name: "Virtual cable output", port: .Receiver },
+            desktop.Device { id: "phones", name: "Headphones", port: .Headphones }
+        ]
+    }
+    if name.starts_with("preferences") {
+        s.page = .Preferences
+        if name == "preferences-restarting" { s.restart = .Stopping { pid: 1, until: 0 } }
+        if name == "preferences-waiting" { s.status = .None }
+        s.updates.show = name == "preferences-checking" || name == "preferences-error" ||
+                         name == "preferences-current" || name == "preferences-available"
+        if name == "preferences-checking" { s.updates.progress = .Checking }
+        else if name == "preferences-error" { s.updates.progress = .Network }
+        else if s.updates.show {
+            let version = if name == "preferences-current" { "1.0.0" } else { "1.1.0" }
+            s.updates.last = .Some(Check { checked_at: desktop.Stamp {}, version: .Some(version) })
+        }
+    }
+    else if name.starts_with("devices") { s.page = .Devices }
+    else if !name.starts_with("mixer") { s.page = .Mic }
+    if name == "mixer-bypass" { s.prefs.suppress_noise = false }
+    if name == "mic-error" { s.error = s.t("Microphone disconnected or stalled.","マイクから音声が届いていません。") }
+    if name == "mic-offline" { s.status = .None }
+    if name == "mic-playing" || name == "mic-recorded" { s.take.frames = mix.RATE }
+    if name == "mic-recording" { s.capture.reader.blocks(1e-7,30) }
+    if name.starts_with("tone-") || name.starts_with("adjust-") {
+        let tone = name.starts_with("tone-")
+        s.page = if tone { .Mixer } else { .Mic }
+        s.guide = Guidance {
+            kind: if tone { .Tone } else { .Suppression }
+            suggested: mix.Recommendation { limit_db: 12, onset_loss_db: 1.5, room_reduction_db: 9.0 }
+            tone: mix.Tone { gain_percent: 135, low_cut_hz: 65, compressor_ratio: 2 }
+            failure: if tone { s.changed() } else { s.stalled() }
+            phrase: if name == "adjust-recording" { 2 } else { 1 }
+        }
+        s.guide.stage = match name {
+            "tone-setup" => .Intro
+            "tone-opening" | "adjust-opening" => .Opening
+            "tone-room" | "adjust-room" => .Room
+            "tone-read" | "tone-measuring" | "adjust-measuring" | "adjust-read" | "adjust-recording" => .Read
+            "tone-analyzing" | "adjust-analyzing" => .Analyzing
+            "adjust-preview" => .Preview
+            "adjust-restoring" => .Restoring
+            "tone-playing" | "tone-ready" | "adjust-ready" => .Ready
+            _ => .Failed
+        }
+        s.capture.draft.clip.frames = mix.RATE
+        if !name.ends_with("measuring") { s.capture.reader.blocks(1e-7,30) }
+    }
+    s
+}
+
+// Independent entry point, excluded from the installed application.
+namespace orvia.snapshots
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, desktop.Audio, desktop.Shell, orvia.Storage, orvia.Releases, mix.Kernels } {
+        let name = std.os.env("ORVIA_SNAPSHOT_SCENE") ?? "mixer"
+        let panel = orvia.fixture(name,(std.os.env("ORVIA_SNAPSHOT_LANGUAGE") ?? "en") == "ja")
+        orvia.window(mut panel)
+    }
+}

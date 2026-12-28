@@ -1,0 +1,63 @@
+namespace mix
+
+priv layer Signal(speech: f32, noise: f32, hz: f64, cancelled: bool): Guide {
+    fn read(part: u64, frame: u64, mut stereo: [f32]) -> bool {
+        if cancelled { return false }
+        for i in 0..stereo.len()/2 {
+            let t = (frame+i).to_f64()*f64.TAU/48000.0
+            let background = noise*(t*25.0).sin().to_f32()
+            let voice = if part > 0 && frame < 48000 { speech*(t*hz).sin().to_f32() } else { 0.0 }
+            stereo[i*2] = background+voice
+            stereo[i*2+1] = background+voice
+        }
+        true
+    }
+}
+
+test "guides reject cancelled, incomplete, silent and clipped recordings" {
+    provide { Kernels } {
+        provide { Signal(0.1,0.0,440.0,true) } {
+            assert (try recommend_tone(48000,72000)) is .Err(.Incomplete)
+            assert (try recommend_limit(48000,72000,72000,true)) is .Err(.Incomplete)
+        }
+        provide { Signal(0.0,0.0,440.0,false) } {
+            assert (try recommend_tone(23999,72000)) is .Err(.Incomplete)
+            assert (try recommend_tone(48000,72000)) is .Err(.UnclearSpeech)
+            assert (try recommend_limit(48000,72000,72000,false)) is .Err(.UnclearSpeech)
+        }
+        provide { Signal(1.0,0.0,440.0,false) } {
+            assert (try recommend_tone(48000,72000)) is .Err(.Clipped)
+            assert (try recommend_limit(48000,72000,72000,false)) is .Err(.Clipped)
+        }
+    }
+}
+
+test "the tone guide preserves speech and handles a partial final block" {
+    provide { Signal(0.1,0.0,440.0,false) } {
+        let tone = recommend_tone(48000,72009)?
+        assert tone.gain_percent == 142 && tone.low_cut_hz == 0 && tone.compressor_ratio == 1
+    }
+    provide { Signal(0.1,0.01,440.0,false) } {
+        let tone = recommend_tone(48000,72000)?
+        assert tone == Tone { low_cut_hz: 50, gain_percent: 141 }
+    }
+    provide { Signal(0.1,0.01,52.0,false) } {
+        let tone = recommend_tone(48000,72009)?
+        assert tone == Tone { gain_percent: 139 }
+    }
+    provide { Signal(0.2,0.02,220.0,false) } {
+        let tone = recommend_tone(48000,72009)?
+        assert tone == Tone { low_cut_hz: 50, gain_percent: 70 }
+    }
+}
+
+test "the two-phrase guide protects the start of each phrase" {
+    provide { Kernels, Signal(0.1,0.01,440.0,false) } {
+        let recommendation = recommend_limit(48000,72000,72000,true)?
+        assert recommendation.onset_loss_db <= 6.01
+        assert recommendation.limit_db == 6
+        assert (recommendation.room_reduction_db-6.0).abs() < 0.01
+        let stereo = recommend_limit(48000,72000,72000,false)?
+        assert stereo.limit_db == recommendation.limit_db
+    }
+}

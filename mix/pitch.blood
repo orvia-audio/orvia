@@ -1,0 +1,176 @@
+namespace mix
+
+// RNNoise pitch estimator. Whiten a 36 ms history at half rate, search two
+// promising quarter-rate lags, then reject octave errors using previous pitch.
+@derive(Copy)
+struct Pitch { period: u64 = 0, gain: f32 = 0.0 }
+
+fn whiten(samples: [f32], mut low: [f32]) {
+    low[0] = (samples[1]*0.5+samples[0])*0.5
+    for i in 1..864 { low[i] = ((samples[2*i-1]+samples[2*i+1])*0.5+samples[2*i])*0.5 }
+    let ac = [0.0f32; 5]
+    // Autocorrelate consecutive lags together without reordering any sum.
+    let lags = std.simd.f32x4.splat(0.0)
+    for i in 0..860 {
+        ac[0] += low[i]*low[i]
+        lags += std.simd.f32x4.splat(low[i])*std.simd.f32x4.load_slice(low,i+1)
+    }
+    let lane = std.simd.f32x4.to_array(lags)
+    for k in 1..5 { ac[k] = lane[k-1] }
+    for k in 0..5 {
+        let tail = 0.0f32
+        for i in 860+k..864 { tail += low[i]*low[i-k] }
+        ac[k] += tail
+    }
+    ac[0] *= 1.0001
+    for i in 1..5 { let v = 0.008*i.to_f32(); ac[i] -= ac[i]*v*v }
+    let lpc = [0.0f32; 4]
+    let error = ac[0]
+    if error != 0.0 {
+        for i in 0..4 {
+            let sum = 0.0f32
+            for j in 0..i { sum += lpc[j]*ac[i-j] }
+            let r = -(sum+ac[i+1])/error
+            lpc[i] = r
+            for j in 0..(i+1)/2 {
+                let k = i-1-j
+                let a = lpc[j]
+                let b = lpc[k]
+                lpc[j] = a+r*b
+                lpc[k] = b+r*a
+            }
+            error -= r*r*error
+            if error < 0.001*ac[0] { break }
+        }
+    }
+    let scale = 1.0f32
+    for i in 0..4 { scale *= 0.9; lpc[i] *= scale }
+    let taps: [f32; 5] = [lpc[0]+0.8, lpc[1]+0.8*lpc[0], lpc[2]+0.8*lpc[1],
+                          lpc[3]+0.8*lpc[2], 0.8*lpc[3]]
+    // Work backwards so every read sees the original sample.
+    for block in 0..107 {
+        let i = 856-block*8
+        let v = std.simd.f32x8.load_slice(low,i)
+        for lag in 0..5 {
+            v += std.simd.f32x8.splat(taps[lag])*std.simd.f32x8.load_slice(low,i-lag-1)
+        }
+        std.simd.f32x8.store_slice(v,mut low,i)
+    }
+    for j in 0..8 {
+        let i = 7-j
+        for lag in 0..std.num.min(i,5u64) { low[i] += taps[lag]*low[i-lag-1] }
+    }
+}
+
+fn best_lags(corr: [f32], y: [f32], n: u64) -> (u64,u64) {
+    let energy = 1.0f32
+    for i in 0..n { energy += y[i]*y[i] }
+    let best = 0u64
+    let next = 1u64
+    let num = -1.0f32
+    let den = 0.0f32
+    let num2 = -1.0f32
+    let den2 = 0.0f32
+    for i in 0..corr.len() {
+        let score = corr[i]*corr[i]
+        if corr[i] > 0.0 && score*den2 > num2*energy {
+            if score*den > num*energy {
+                next = best; num2 = num; den2 = den
+                best = i; num = score; den = energy
+            } else { next = i; num2 = score; den2 = energy }
+        }
+        energy += y[i+n]*y[i+n] - y[i]*y[i]
+        energy = energy.max(1.0)
+    }
+    (best,next)
+}
+
+fn pitch_dot(x: [f32], start: u64) -> f32 {
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..120 {
+        let j = 4*i
+        sum += std.simd.f32x4.load_slice(x,384+j)*std.simd.f32x4.load_slice(x,start+j)
+    }
+    let lanes = std.simd.f32x4.to_array(sum)
+    lanes[0]+lanes[1]+lanes[2]+lanes[3]
+}
+
+fn refine(a: f32, b: f32, c: f32, index: u64) -> u64 {
+    if c-a > 0.7*(b-a) { index+1 }
+    else if a-c > 0.7*(b-c) { index-1 }
+    else { index }
+}
+
+fn coarse_period(x: [f32]) -> u64 {
+    let low = [0.0f32; 432]
+    for i in 0..432 { low[i] = x[2*i] }
+    let corr = [0.0f32; 294]
+    // Evaluate adjacent lags together. Each lane accumulates the original
+    // time sequence in order, keeping near-tied pitch decisions stable.
+    for group in 0..7 {
+        let i = group*24
+        let a = std.simd.f32x8.splat(0.0)
+        let b = std.simd.f32x8.splat(0.0)
+        let c = std.simd.f32x8.splat(0.0)
+        for j in 0..240 {
+            let x = std.simd.f32x8.splat(low[192+j])
+            a += x*std.simd.f32x8.load_slice(low,i+j)
+            b += x*std.simd.f32x8.load_slice(low,i+j+8)
+            c += x*std.simd.f32x8.load_slice(low,i+j+16)
+        }
+        std.simd.f32x8.store_slice(a,mut corr,i)
+        std.simd.f32x8.store_slice(b,mut corr,i+8)
+        std.simd.f32x8.store_slice(c,mut corr,i+16)
+    }
+    let (a,b) = best_lags(corr[0..147], low, 240)
+    for i in 0..294 {
+        let near = (i+2 >= 2*a && i <= 2*a+2) || (i+2 >= 2*b && i <= 2*b+2)
+        corr[i] = if near { pitch_dot(x,i).max(-1.0) } else { 0.0 }
+    }
+    let (i,_) = best_lags(corr, x, 480)
+    let period = 768-2*i
+    if i == 0 || i == 293 { return period }
+    refine(corr[i-1],corr[i],corr[i+1],period)
+}
+
+fn Pitch.estimate(mut last: Pitch, history: [f32]) -> u64 {
+    let x = [0.0f32; 864]
+    whiten(history,mut x)
+    let t0 = std.num.min(coarse_period(x)/2,383u64)
+    let energies = [0.0f32; 385]
+    let xx = pitch_dot(x,384)
+    let energy = xx
+    energies[0] = xx
+    for i in 1..385 {
+        energy += x[384-i]*x[384-i] - x[864-i]*x[864-i]
+        energies[i] = energy.max(0.0)
+    }
+    let t = t0
+    let best_xy = pitch_dot(x,384-t0)
+    let best_yy = energies[t0]
+    let g0 = best_xy/(1.0+xx*best_yy).sqrt()
+    let gain = g0
+    let check: [u64; 16] = [0,0,3,2,3,2,5,2,3,2,3,2,5,2,3,2]
+    for k in 2..16 {
+        let lag = (2*t0+k)/(2*k)
+        if lag < 30 { break }
+        let other = if k != 2 { (2*check[k]*t0+k)/(2*k) }
+                    else if lag+t0 > 384 { t0 } else { lag+t0 }
+        let xy = (pitch_dot(x,384-lag)+pitch_dot(x,384-other))*0.5
+        let yy = (energies[lag]+energies[other])*0.5
+        let score = xy/(1.0+xx*yy).sqrt()
+        let prev = last.period/2
+        let distance = if lag > prev { lag-prev } else { prev-lag }
+        let continuation = if distance <= 1 { last.gain }
+                           else if distance <= 2 && 5*k*k < t0 { last.gain*0.5 }
+                           else { 0.0 }
+        let threshold = if lag < 90 { (0.85*g0-continuation).max(0.4) }
+                        else { (0.7*g0-continuation).max(0.3) }
+        if score > threshold { t = lag; best_xy = xy; best_yy = yy; gain = score }
+    }
+    best_xy = best_xy.max(0.0)
+    let predicted = if best_yy <= best_xy { 1.0f32 } else { best_xy/(best_yy+1.0) }
+    last.gain = predicted.min(gain)
+    last.period = std.num.max(60u64,refine(pitch_dot(x,385-t),pitch_dot(x,384-t),pitch_dot(x,383-t),2*t))
+    last.period
+}

@@ -1,0 +1,43 @@
+namespace desktop
+
+test "settings round-trip, accept legacy spellings and distinguish invalid data from defaults" {
+    assert settings_from("{}") == Option.Some(Settings {})
+    assert settings_from("null") is .None
+    assert settings_from(r#"{"input":7}"#) is .None
+    assert settings_from(r#"{"mixing":"other"}"#) is .None
+    let s = settings_from(r#"{"mixing":"left","noise_method":"spectral","gain_percent":73,"monitor_enabled":true}"#) ?? Settings {}
+    assert s.mixing == "average" && s.noise_method == "webrtc"
+    assert s.gain_percent == 73 && s.check_updates_automatically && s.monitor_enabled
+    assert settings_from(std.json.encode<Settings>(s)) == Option.Some(s)
+}
+
+test "auditions expire at fourteen seconds, reject future stamps and require an unchanged mix" {
+    let stamp = Stamp.from_ns(20000000000)
+    let a = Audition { started: stamp, refreshed: stamp, baseline: Settings {}, limit_db: .Some(12) }
+    let wire = std.json.encode<Audition>(a)
+    assert !wire.contains(r#""tone""#)
+    let trial = std.json.decode<Audition>(wire)?
+    let s = Settings {}
+    assert trial.active(s,33999999999)
+    assert !trial.active(s,34000000000)
+    assert !trial.active(s,19999999999)
+    s.monitor_enabled = true
+    assert trial.active(s,20000000000)
+    s.gain_percent = 0
+    assert !trial.active(s,20000000000)
+    s = Settings { suppress_noise: false }
+    assert !trial.active(s,20000000000)
+}
+
+test "status and event formats interoperate with existing clients" {
+    let status = Status { observed: Stamp.from_ns(20000000001), spectrum: .Some(mix.Spectrum {}) }
+    status.signal.peaks.push([5,7])
+    let text = std.json.encode<Status>(status)
+    assert text.contains("[[5,7]]")
+    assert std.json.decode<Status>(text)? == status
+    assert Event.RouteError("missing").wire() == r#"{"route_error":"missing"}"#
+    assert Event.Stopped.wire() == r#""stopped""#
+    let entry = Entry { timestamp: "1", event: Event.Noise(.None).wire() }
+    let decoded = std.json.decode<Entry>(std.json.encode<Entry>(entry))?
+    assert decoded.kind() == Event.Noise(.None)
+}

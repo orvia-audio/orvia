@@ -1,0 +1,129 @@
+namespace orvia
+
+fn devices_page(s: Panel, mut v: ui.View<Msg>) {
+    card(mut v,"input",12.0) { mut b =>
+        b.row("mic",line(26.0)) { mut r => heading(mut r,.Mic,s.t("Microphone input","マイク入力")) }
+        picker(s,mut b,.Microphone)
+    }
+    card(mut v,"cable",12.0) { mut b =>
+        b.row("output",line(26.0)) { mut r => heading(mut r,.Route,s.t("Virtual microphone output","仮想マイク出力")) }
+        picker(s,mut b,.Cable)
+        b.row("receiver",line(26.0)) { mut r => heading(mut r,.Mic,s.t("Virtual microphone recording endpoint","仮想マイクの録音側")) }
+        picker(s,mut b,.Receiver)
+    }
+}
+
+fn preferences(s: Panel, mut v: ui.View<Msg>) {
+    card(mut v,"language",12.0) { mut b =>
+        b.row("heading",line(26.0)) { mut r => heading(mut r,.Language,s.t("Language","表示言語")) }
+        b.row("options",line(37.0)) { mut r =>
+            button(mut r,"system",s.t("System","システム設定"),.None,s.prefs.language == "system",.Language(.System))
+            button(mut r,"en","English",.None,s.prefs.language == "english",.Language(.English))
+            button(mut r,"ja","日本語",.None,s.prefs.language == "japanese",.Language(.Japanese))
+        }
+    }
+    card(mut v,"app",12.0) { mut b =>
+        let narrow = b.width() < 675.0
+        b.row("heading",line(26.0)) { mut r => heading(mut r,.Info,s.t("Application","アプリ")) }
+        b.row("version",line(21.0)) { mut r => text(mut r,"text","Orvia ${s.version}",14.0,MUTED) }
+        b.row("auto",line(if narrow { 52.0 } else { 36.0 })) { mut r =>
+            let label = s.t("Automatically check for updates","更新を自動で確認")
+            let ft = font(mut r,16.0,INK,label)
+            r.text_box("label",label,.Fill,.Hug,ft)
+            toggle(s,mut r,"enabled",label,s.prefs.check_updates_automatically,.AutoUpdate)
+        }
+        b.row("buttons",line(37.0)) { mut r =>
+            button(mut r,"check",s.t("Check for updates","更新を確認"),.Some(.Refresh),false,.Check,!s.updates.checking())
+            button(mut r,"open",s.t("Open releases","リリースを開く"),.Some(.Open),false,.Releases)
+        }
+    }
+    card(mut v,"engine",12.0) { mut b =>
+        let narrow = b.width() < 690.0
+        let label = s.t("Audio engine","音声エンジン")
+        if narrow { b.row("heading",line(26.0)) { mut r => heading(mut r,.Engine,label) } }
+        b.row("top",line(37.0)) { mut r =>
+            if !narrow { heading(mut r,.Engine,label); gap(mut r) }
+            button(mut r,"log",s.t("Open log file","ログファイルを開く"),.Some(.Open),false,.OpenLog)
+            button(mut r,"restart",s.t("Restart","再起動"),.Some(.Refresh),false,.Restart,s.restart is .Idle)
+        }
+        b.row("version",line(23.0)) { mut r =>
+            if !(s.restart is .Idle) {
+                icon(mut r,.Refresh,16.0,MUTED)
+                text(mut r,"state",s.t("Restarting","再起動中"),14.0,MUTED)
+            } else if s.status is .Some(status) {
+                let matches = status.version == s.version
+                let ink = if matches { 0x137447u32 } else { ACCENT }
+                icon(mut r,if matches { .Check } else { .Alert },16.0,ink)
+                text(mut r,"state",if matches { s.t("Version matches","バージョン一致") } else {
+                    s.t("Version mismatch","バージョン不一致") },14.0,ink)
+            } else {
+                icon(mut r,.Info,16.0,MUTED)
+                text(mut r,"state",s.t("Awaiting engine","エンジン応答待ち"),14.0,MUTED)
+            }
+            gap(mut r)
+            let available = r.width()-380.0
+            let version = if s.status is .Some(st) { ellipsis(mut r,st.version,available) } else { "—" }
+            text(mut r,"number",version,14.0,INK)
+        }
+    }
+}
+
+fn mixer(s: Panel, mut v: ui.View<Msg>, width: f32) {
+    v.col("panels",ui.Box.col(8.0)) { mut cards =>
+        graph(s,mut cards,width)
+        card(mut cards,"noise",8.0) { mut b =>
+            let method = s.prefs.method()
+            let label = s.t("Noise suppression","ノイズ抑制")
+            let separate = width < 610.0
+            if separate { b.row("heading",line(26.0)) { mut r => heading(mut r,.Filter,label) } }
+            b.row("method",line(37.0)) { mut r =>
+                if !separate { heading(mut r,.Filter,label); gap(mut r) }
+                button(mut r,"off",s.t("Off","オフ"),.None,method is .Off,.Suppress(.Off))
+                button(mut r,"df","DeepFilterNet3",.None,method is .DeepFilterNet3,.Suppress(.DeepFilterNet3))
+                button(mut r,"rn","RNNoise",.None,method is .RnNoise,.Suppress(.RnNoise))
+                button(mut r,"ns","WebRTC",.None,method is .WebRtc,.Suppress(.WebRtc))
+            }
+            if method is .DeepFilterNet3 {
+                b.row("label",line(37.0)) { mut r =>
+                    text(mut r,"limit",s.t("Suppression limit","抑制の上限"),14.0,INK)
+                    gap(mut r)
+                    text(mut r,"db",Slider.Limit.display(s,s.current(.Limit)),14.0,INK)
+                    button(mut r,"adjust",s.t("Auto adjust","自動調節"),.Some(.Adjust),false,.Adjust)
+                }
+                slider(s,mut b,.Limit,width-34.0)
+            }
+            rule(mut b,BORDER)
+            b.row("mode",line(37.0)) { mut r =>
+                heading(mut r,.Split,s.t("Channels","チャンネル"))
+                gap(mut r)
+                button(mut r,"stereo",s.t("Stereo","ステレオ"),.None,s.prefs.mixing == "stereo",.Mono(false))
+                button(mut r,"mono",s.t("Mono","モノラル"),.None,s.prefs.mixing == "average",.Mono(true))
+            }
+        }
+        card(mut cards,"tone",8.0) { mut b =>
+            b.row("heading",line(37.0)) { mut r =>
+                heading(mut r,.Adjust,s.t("Tone","音質調整"))
+                gap(mut r)
+                button(mut r,"setup",s.t("Auto setup","自動設定"),.Some(.Adjust),false,.Setup)
+            }
+            tone_sliders(s,mut b,width-34.0)
+        }
+        card(mut cards,"monitor",8.0) { mut b =>
+            let note = if !s.prefs.monitor_enabled { "" }
+                else if s.status is .Some(status) && status.monitor_error is .Some(_) {
+                    s.t("Check receiver and headphones","仮想マイクの録音側とヘッドホンを確認")
+                } else if !(s.status is .Some(live) && live.monitoring) {
+                    s.t("Waiting for audio","音声入力待ち")
+                } else { "" }
+            b.row("heading",line(36.0)) { mut r =>
+                let label = s.t("Headphone monitor","ヘッドホンモニター")
+                heading(mut r,.Headphones,label)
+                gap(mut r)
+                if note != "" && width >= 600.0 { text(mut r,"status",note,13.0,MUTED) }
+                toggle(s,mut r,"enabled",label,s.prefs.monitor_enabled,.Monitor)
+            }
+            if note != "" && width < 600.0 { text(mut b,"status",note,13.0,MUTED) }
+            picker(s,mut b,.Monitor)
+        }
+    }
+}

@@ -1,0 +1,18 @@
+Package {
+    name: "orvia"
+    entry: "orvia.main"
+    version: "0.1.7-snapshot.1"
+    ffi: Ffi {
+        symbols: ["orvia_file_*", "orvia_release_*"]
+        common: Link { c_sources: ["storage.c", "release.c"], c_flags: ["-std=c23"] }
+        windows: Link { libs: ["winhttp"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        linux: Link { libs: ["curl"] }
+        macos: Link { libs: ["curl"] }
+    }
+    deps: [
+        Dep { name: "mix", allow_ffi: true }
+        Dep { name: "desktop", allow_ffi: true }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

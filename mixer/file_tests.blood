@@ -1,0 +1,122 @@
+namespace orvia
+
+test "recording replacement preserves open readers and failed retakes" {
+    provide { std.sys.Host, std.os.Libc, Storage } {
+        let dir = std.os.temp_dir("/tmp","orvia_takes")?
+        let path = "$dir/recording.wav"
+        defer {
+            let _ = desktop.remove(path)
+            let _ = try std.os.rmdir(dir)
+        }
+        assert latest(dir) == ""
+        let .Some(first) = Draft.begin(dir,true) else { assert false; return }
+        defer first.discard()
+        let samples = [0.125f32,-0.25f32,0.5f32,0.125f32]
+        assert first.clip.append(samples)
+        assert Storage.size(first.clip.file) == WAV_HEADER+16
+        let .Some(saved) = first.finish(dir) else { assert false; return }
+        defer saved.reset()
+        assert saved.frames == 2 && latest(dir) == path
+        let .Some(cancelled) = Draft.begin(dir,true) else { assert false; return }
+        assert cancelled.finish(dir) is .None
+        cancelled.discard()
+        let .Some(next) = Draft.begin(dir,true) else { assert false; return }
+        defer next.discard()
+        assert next.clip.append([0.125f32,0.25f32])
+        assert Storage.size(saved.file) == WAV_HEADER+16
+        let .Some(value) = next.finish(dir) else { assert false; return }
+        defer value.reset()
+        let old = [0.0f32; 4]
+        assert saved.read(0,mut old) && old[1] == -0.25
+        assert !saved.read(1,mut old)
+        let file = Storage.open(path,0)
+        assert file != 0
+        defer Storage.close(file)
+        let .Some(published) = parse_clip(file) else { assert false; return }
+        assert published.frames == 1
+        assert published.read(0,mut old[..2]) && old[1] == 0.25
+    }
+}
+
+test "private preview and resampling 24 kHz stereo across odd boundaries" {
+    provide { std.sys.Host, std.os.Libc, Storage } {
+        let dir = std.os.temp_dir("/tmp","orvia_preview")?
+        defer { let _ = try std.os.rmdir(dir) }
+        let .Some(draft) = Draft.begin(dir,false) else { assert false; return }
+        defer draft.discard()
+        assert draft.clip.append([0.0f32,0.0f32,1.0f32,-1.0f32,0.0f32,0.0f32])
+        assert latest(dir) == ""
+        let .Some(take) = draft.finish(dir) else { assert false; return }
+        defer take.reset()
+        take.rate = 24000
+        let buf = [0.0f32; 10]
+        assert resample(take,1,mut buf)
+        assert buf[0] == 0.5 && buf[1] == -0.5
+        assert buf[2] == 1.0 && buf[3] == -1.0 && buf[4] == 0.5 && buf[9] == 0.0
+        assert latest(dir) == ""
+    }
+}
+
+test "reject incomplete and padded WAVs and preserve float bits in valid takes" {
+    provide { std.sys.Host, std.os.Libc, Storage } {
+        let dir = std.os.temp_dir("/tmp","orvia_wave")?
+        defer { let _ = try std.os.rmdir(dir) }
+        let .Some(draft) = Draft.begin(dir,false) else { assert false; return }
+        defer draft.discard()
+        let file = draft.clip.file
+        let data = [-0.0f32,1.0f32,-1.0f32,0.25f32]
+        assert draft.clip.append(data)
+        assert Storage.write(file,0,header(3)) != 0
+        assert parse_clip(file) is .None
+        let padded = header(2)
+        padded[32] = 12
+        assert Storage.write(file,0,padded) != 0
+        assert parse_clip(file) is .None
+        let odd = header(2)
+        put_size(mut odd,64,15)
+        assert Storage.write(file,0,odd) != 0
+        assert parse_clip(file) is .None
+        let .Some(clip) = draft.finish(dir) else { assert false; return }
+        defer clip.reset()
+        let samples = [0.0f32; 4]
+        assert clip.read(0,mut samples)
+        for i in 0..4 { assert samples[i].to_bits() == data[i].to_bits() }
+    }
+}
+
+test "tone preview matches a continuous signal across the gap and the last partial block" {
+    provide { std.sys.Host, std.os.Libc, Storage } {
+        let dir = std.os.temp_dir("/tmp","orvia_pair")?
+        defer { let _ = try std.os.rmdir(dir) }
+        let .Some(a) = Draft.begin(dir,false) else { assert false; return }
+        defer a.discard()
+        let .Some(b) = Draft.begin(dir,false) else { assert false; return }
+        defer b.discard()
+        assert a.clip.append([0.6f32; 1466])
+        assert b.clip.append([-0.7f32; 1016])
+        let .Some(room) = a.finish(dir) else { assert false; return }
+        defer room.reset()
+        let .Some(voice) = b.finish(dir) else { assert false; return }
+        defer voice.reset()
+        let settings = mix.Tone { low_cut_hz: 80, gain_percent: 135, compressor_ratio: 3 }
+        let p = Player { room, voice, pair: true, tone: mix.Dynamics.new(settings) }
+        let expected = mix.Dynamics.new(settings)
+        let start = room.frames+12000
+        let stop = start+voice.frames
+        while p.position < stop {
+            let n = std.num.min(mix.BLOCK,stop-p.position)
+            let input = [0.0f32; 960]
+            let output = [1.0f32; 960]
+            for i in 0..n {
+                let pos = p.position+i
+                let value = if pos < room.frames { 0.6f32 } else if pos < start { 0.0 } else { -0.7 }
+                input[i*2] = value
+                input[i*2+1] = value
+            }
+            let _ = expected.process(mut input[..2*n],false,false)
+            assert p.tone_block(mut output[..2*n])
+            for i in 0..2*n { assert input[i].to_bits() == output[i].to_bits() }
+            p.position += n
+        }
+    }
+}

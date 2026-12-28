@@ -1,0 +1,15 @@
+Package {
+    name: "desktop"
+    deps: [Dep { name: "mix", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["orvia_audio_*", "orvia_host_*"]
+        common: Link { c_sources: ["audio.c"], c_flags: ["-std=c23"] }
+        windows: Link { c_sources: ["endpoints.c", "wasapi.c", "windows.c"], libs: ["ole32", "user32", "shell32"] }
+        macos: Link {
+            c_sources: ["endpoints.c", "unix.c", "apple.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation", "CoreServices", "AppKit"]
+        }
+        linux: Link { c_sources: ["pulse.c", "unix.c", "linux.c"], libs: ["pulse", "xcb"], ld_flags: ["-pthread"] }
+    }
+}

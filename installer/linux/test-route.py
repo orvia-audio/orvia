@@ -1,5 +1,6 @@
 """Record a generated tone through the installed Orvia PipeWire microphone."""
 
+import argparse
 import array
 import contextlib
 import json
@@ -21,6 +22,12 @@ def wait_for(check, message, timeout=10):
         time.sleep(0.1)
     raise RuntimeError(message)
 
+
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("--resample", action="store_true",
+                 help="Check only the 44.1 kHz mono input through the 48 kHz receiver")
+resample = cli.parse_args().resample
+input_rate = 44100 if resample else 48000
 
 with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     env = {**os.environ, "XDG_RUNTIME_DIR": tmp, "XDG_DATA_HOME": tmp,
@@ -49,6 +56,12 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     wait_for(lambda: status.exists() and json.loads(status.read_text())["message"]
              == "Choose a virtual output in microphone settings",
              "An unset output should wait for device selection")
+    if resample:
+        env["XDG_CONFIG_HOME"] = tmp
+        config = Path(tmp, "pipewire/pipewire.conf.d")
+        config.mkdir(parents=True)
+        (config / "rate.conf").write_text(
+            "context.properties = { default.clock.rate = 44100 default.clock.allowed-rates = [ 44100 ] }\n")
     start("pipewire")
     wait_for(lambda: Path(tmp, "pipewire-0").is_socket(), "PipeWire did not start")
     start("wireplumber")
@@ -60,19 +73,27 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
                                     ("sources", "orvia_microphone", "Orvia Microphone")]:
         devices = json.loads(run("pactl", "--format=json", "list", kind))
         assert next(d["description"] for d in devices if d["name"] == name) == description
-    run("pactl", "load-module", "module-null-sink", "sink_name=test_input", "rate=48000")
-    run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
-        "source_name=test_microphone")
-    run("pactl", "load-module", "module-null-sink", "sink_name=test_headphones", "rate=48000")
+    run("pactl", "load-module", "module-null-sink", "sink_name=test_input", f"rate={input_rate}")
+
+    def microphone(*options):
+        return run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
+                   "source_name=test_microphone", *options).strip()
+
+    def headset():
+        return run("pactl", "load-module", "module-null-sink", "sink_name=test_headphones", "rate=48000").strip()
+
+    mic_module = microphone()
+    headphones_module = headset()
     (state / "settings.json").write_text(json.dumps({
         "input": "pulseaudio:test_microphone", "output": "pulseaudio:orvia_output",
         "gain_percent": 100, "suppress_noise": False, "monitor": "pulseaudio:test_headphones",
+        "check_updates_automatically": False,
     }))
     (state / "observe").touch()
     wait_for(lambda: status.exists() and "Streaming" in json.loads(status.read_text())["message"],
              "Orvia did not start streaming")
-    samples = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / 48000))
-                                for i in range(48000 * 2)))
+    samples = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / input_rate))
+                                for i in range(input_rate * 2)))
     raw = Path(tmp, "recording.raw")
     with raw.open("wb") as output:
         recorder = start("parec", "-d", "orvia_microphone", "--latency-msec=20", "--raw", "--format=s16le",
@@ -84,7 +105,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
         (state / "observe").unlink(missing_ok=True)
         with tone.open("rb") as source:
             player = start("pacat", "-d", "test_input", "--latency-msec=20", "--raw", "--format=s16le",
-                           "--channels=1", "--rate=48000", stdin=source)
+                           "--channels=1", f"--rate={input_rate}", stdin=source)
             def measured_tone():
                 report = json.loads(status.read_text())
                 hz = (report.get("spectrum") or {}).get("peak_hz")
@@ -105,6 +126,12 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
         snapshot = json.loads(status.read_text()) if status.exists() else {}
         snapshot.pop("signal", None)
         raise AssertionError(f"440 Hz amplitude {amplitude:.0f} in {len(captured)} samples; engine {snapshot}")
+    if resample:
+        assert "44100" in run("pw-metadata", "-n", "settings", "0", "clock.rate")
+        (state / f"stop-engine-{engine.pid}").touch()
+        assert engine.wait(timeout=10) == 0
+        print(f"44.1 kHz mono to 48 kHz receiver, 440 Hz amplitude {amplitude:.0f}.")
+        raise SystemExit(0)
     # Equal spectrum frames need a heartbeat. Counter changes still publish immediately.
     spectrum_lease = state / "observe-spectrum"
     spectrum_lease.touch()
@@ -163,6 +190,61 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     wait_for(lambda: not status.exists(), "The hidden mixer kept its observer active", timeout=10)
     run("xdotool", "windowmap", "--sync", window)
     wait_for(waveform_visible, "The restored mixer did not resume waveform observation", timeout=4)
+    # Exercise the real input bindings as well as the settings file protocol.
+    run("xdotool", "windowfocus", "--sync", window)
+    settings_path = state / "settings.json"
+
+    def click(x, y):
+        run("xdotool", "mousemove", "--window", window, str(x), str(y), "click", "1")
+
+    def expect_setting(key, expected):
+        def changed():
+            return json.loads(settings_path.read_text()).get(key) == expected
+        try:
+            wait_for(changed, f"Expected {key} = {expected}", timeout=5)
+        except RuntimeError:
+            print("Saved settings:", settings_path.read_text())
+            raise
+
+    click(386, 97)
+    wait_for(lambda: status.exists() and json.loads(status.read_text()).get("spectrum"),
+             "The spectrum tab did not request bands")
+    click(277, 97)
+    wait_for(waveform_visible, "The history tab did not resume waveform data")
+    run("xdotool", "mousemove", "--window", window, "522", "501", "mousedown", "1",
+        "sleep", "0.1", "mousemove", "--window", window, "622", "501",
+        "sleep", "0.1", "mouseup", "1")
+    expect_setting("gain_percent", 150)
+    for key, percent in [("Left", 149), ("shift+Right", 159), ("Home", 0), ("End", 200)]:
+        run("xdotool", "key", key)
+        expect_setting("gain_percent", percent)
+    click(522, 501)
+    expect_setting("gain_percent", 100)
+    for x, name in [(662, "rnnoise"), (755, "webrtc"), (537, "deepfilternet3")]:
+        click(x, 296)
+        expect_setting("suppress_noise", True)
+        expect_setting("noise_method", name)
+    click(447, 296)
+    expect_setting("suppress_noise", False)
+    click(752, 350)
+    expect_setting("mixing", "average")
+    click(675, 350)
+    expect_setting("mixing", "stereo")
+    click(65, 150)
+    time.sleep(.3)
+    click(294, 146)
+    run("xdotool", "key", "--delay", "180", "Home", "Return")
+    expect_setting("input", None)
+    click(294, 146)
+    run("xdotool", "key", "--delay", "180", "Down", "Escape")
+    click(294, 146)
+    run("xdotool", "key", "--delay", "180", "Down", "Return")
+    expect_setting("input", "pulseaudio:test_microphone")
+    click(294, 146)
+    click(237, 480)  # Dismiss the list by clicking outside it.
+    click(65, 98)
+    wait_for(waveform_visible, "The device picker captured input after dismissal")
+    print("Spectrum, gain drag and keys, filter selection, channels and devices passed", flush=True)
     opened = Path(tmp, "opened-file")
 
     def open_log_from_preferences():
@@ -209,6 +291,11 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     test_panel = start("orvia", "--mic-test")
     window = run("xdotool", "search", "--sync", "--onlyvisible", "--name", "Orvia .*Mic test").splitlines()[0]
     run("xdotool", "windowfocus", "--sync", window)
+    # X11 maps the window before the first engine report. Tab order only
+    # includes Record after the window has received a live route.
+    wait_for(lambda: (state / "observe-test-summary").exists() and summary_only(),
+             "Mic test did not connect to the live engine")
+    time.sleep(.5)  # Allow a UI poll and presentation after the report.
     # With an empty take, the primary button is the last control in the panel.
     run("xdotool", "key", "--delay", "250", "shift+Tab", "Return")
     wait_for(recording, "The primary button did not start recording")
@@ -324,9 +411,6 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     window = run("xdotool", "search", "--onlyvisible", "--name", "^Orvia$").splitlines()[0]
     run("xdotool", "windowsize", window, "830", "610", "windowfocus", "--sync", window)
 
-    def click(x, y):
-        run("xdotool", "mousemove", "--window", window, str(x), str(y), "click", "1")
-
     time.sleep(1)
     click(746, 432)  # Auto setup in the tone card
     time.sleep(0.3)
@@ -357,6 +441,78 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     assert take.read_bytes() == second
     (state / "close-window").touch()
     assert mixer.wait(timeout=10) == 0
+
+    # A selected endpoint can disappear while the default speaker is available.
+    # Do not silently start playing the microphone to an unrelated device.
+    run("pactl", "load-module", "module-null-sink", "sink_name=test_guard")
+    run("pactl", "set-default-sink", "test_guard")
+    guard = device_index("sinks", "test_guard")
+
+    def expect_route(message="Streaming", monitoring=True, monitor_error=False):
+        def matches():
+            (state / "observe-summary").touch()
+            assert all(s["sink"] != guard for s in pulse_devices("sink-inputs")), "Unexpected playback to speakers"
+            if not status.exists():
+                return False
+            info = json.loads(status.read_text())
+            return (message in info["message"] and info["monitoring"] == monitoring
+                    and bool(info.get("monitor_error")) == monitor_error)
+        try:
+            wait_for(matches, f"Expected {message} with monitoring={monitoring} and monitor_error={monitor_error}")
+        except RuntimeError:
+            print((state / "engine-log.txt").read_text()[-1500:])
+            raise
+
+    set_controls(monitor_enabled=True, suppress_noise=False, gain_percent=100, low_cut_hz=0, compressor_ratio=1)
+    expect_route()
+    # Record the fallback speaker continuously to catch even brief reroutes.
+    guard_path = Path(tmp, "guard.raw")
+    with guard_path.open("wb") as output:
+        watcher = start("parec", "-d", "test_guard.monitor", "--raw", "--format=float32le",
+                        "--channels=2", "--rate=48000", "--latency-msec=20", stdout=output)
+    with tempfile.TemporaryFile() as signal_file:
+        signal_file.write(marker.tobytes() * 90)
+        signal_file.seek(0)
+        generator = start("pacat", "-d", "test_input", "--raw", "--format=s16le",
+                          "--channels=1", "--rate=48000", "--latency-msec=20", stdin=signal_file)
+    assert record_headphones(lambda: time.sleep(.5)) > 150
+    run("pactl", "unload-module", headphones_module)
+    expect_route(monitoring=False, monitor_error=True)
+    headset()
+    expect_route()
+    run("pactl", "unload-module", mic_module)
+    expect_route("Selected microphone is disconnected", monitoring=False)
+    microphone("channels=1", "channel_map=mono")
+    expect_route()
+    set_controls(output="pulseaudio:test_guard")
+    expect_route("Selected virtual output is disconnected", monitoring=False)
+    set_controls(output="pulseaudio:orvia_output")
+    expect_route()
+    modules = run("pactl", "list", "short", "modules").splitlines()
+
+    def loaded_module(arg):
+        return next(line.split()[0] for line in modules if arg in line.split())
+
+    run("pactl", "unload-module", loaded_module("source_name=orvia_microphone"))
+    expect_route(monitoring=False, monitor_error=True)
+    run("pactl", "unload-module", loaded_module("sink_name=orvia_output"))
+    expect_route("Selected virtual output is disconnected", monitoring=False)
+    run("pactl", "load-module", "module-null-sink", "sink_name=orvia_output", "rate=48000", "channels=2")
+    expect_route(monitoring=False, monitor_error=True)
+    run("pactl", "load-module", "module-remap-source", "master=orvia_output.monitor",
+        "source_name=orvia_microphone", "channels=2")
+    expect_route()
+    assert record_headphones(lambda: time.sleep(.5)) > 150, "Silent monitor after recovery"
+    assert generator.poll() is None and watcher.poll() is None
+    for proc in (generator, watcher):
+        proc.terminate()
+        proc.wait(timeout=5)
+    guard_samples = array.array("f", guard_path.read_bytes())
+    assert len(guard_samples) >= 96000 and not any(guard_samples), "Expected silence on the fallback speaker"
+    set_controls(monitor_enabled=False)
+    expect_route(monitoring=False)
+    print("Device removal, recovery and output selection passed", flush=True)
+
     # Follow default changes through a live server connection even when both inputs stay online.
     run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
         "source_name=test_alternate", "source_properties=device.description=OrviaAlternate")

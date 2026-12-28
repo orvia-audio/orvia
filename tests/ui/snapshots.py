@@ -1,17 +1,15 @@
-"""Compare the rendered GPUI panels on an isolated Ubuntu X11 display."""
+"""Compare the rendered Blood panels on an isolated Ubuntu X11 display."""
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import io
-import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import tempfile
 import time
 
-from fontTools.ttLib import TTFont
 from PIL import Image, ImageChops, ImageGrab, ImageOps
 
 
@@ -19,10 +17,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASELINES = HERE / "snapshots"
 OUTPUT = ROOT / "target/ui-snapshots"
+ROUNDING = set((HERE / "rounding.sha256").read_text().splitlines())
 SCENES = (
     "mixer", "mixer-full", "mixer-bypass", "mixer-spectrum", "mixer-spectrum-inspect",
     "mixer-spectrum-silent", "devices", "devices-picker", "preferences",
     "preferences-checking", "preferences-error", "preferences-current", "preferences-available",
+    "preferences-mismatch", "preferences-restarting", "preferences-waiting",
     "mic", "mic-offline", "mic-error", "mic-standalone", "mic-recording", "mic-recorded",
     "mic-playing", "adjust-room", "adjust-measuring", "adjust-read", "adjust-recording",
     "adjust-analyzing", "adjust-opening", "adjust-preview", "adjust-restoring", "adjust-ready",
@@ -33,6 +33,8 @@ SCENES = (
 
 def install_fallback_fonts(directory):
     """Give every CI render the same Japanese faces, including full-width punctuation."""
+    from fontTools.ttLib import TTFont
+
     fonts = directory / "fonts"
     fonts.mkdir()
     for weight in ("Regular", "Bold"):
@@ -44,23 +46,17 @@ def install_fallback_fonts(directory):
 
 
 def test_binary():
-    """Find the executable Cargo actually built, including custom target directories."""
-    build = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "orvia", "--bin", "orvia", "--no-run",
-         "--message-format=json-render-diagnostics"], cwd=ROOT, stdout=subprocess.PIPE,
-        text=True, check=True,
-    )
-    for line in build.stdout.splitlines():
-        item = json.loads(line)
-        if (item.get("reason") == "compiler-artifact" and item.get("executable")
-                and item["target"]["name"] == "orvia" and item["profile"]["test"]):
-            return item["executable"]
-    raise RuntimeError("Cargo did not produce the mixer test executable")
+    """Compile the independent fixture entry point without starting an engine."""
+    binary = ROOT / "target" / "orvia-snapshot"
+    binary.parent.mkdir(exist_ok=True)
+    subprocess.run(["python3", "installer/compile.py", "linux-snapshots"],
+                   cwd=ROOT, check=True)
+    return binary
 
 
 @contextmanager
 def window_manager():
-    """GPUI's X11 surface starts presenting when a window manager maps the client."""
+    """Let a window manager map and size the client before capturing it."""
     manager = subprocess.Popen(["openbox", "--sm-disable"])
     try:
         deadline = time.monotonic() + 10
@@ -79,15 +75,16 @@ def window_manager():
         manager.wait(timeout=10)
 
 
-def capture(executable, directory, scene, language):
+def capture(executable, directory, scene, language, *, cpu="avx"):
+    # Use the same software Vulkan driver and vector width on all runners.
+    driver, = Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json")
     env = dict(os.environ, ORVIA_SNAPSHOT_SCENE=scene, ORVIA_SNAPSHOT_LANGUAGE=language,
-               ORVIA_SNAPSHOT_DIR=str(directory), FONTCONFIG_FILE=str(HERE / "fonts.conf"),
+               FONTCONFIG_FILE=str(HERE / "fonts.conf"),
+               VK_DRIVER_FILES=str(driver), GALLIUM_OVERRIDE_CPU_CAPS=cpu, LP_NATIVE_VECTOR_WIDTH="128",
                XDG_DATA_HOME=str(directory), XDG_RUNTIME_DIR=str(directory), XDG_SESSION_TYPE="x11", LANG="C.UTF-8",
                LC_ALL="C.UTF-8")
     env.pop("WAYLAND_DISPLAY", None)
-    env.pop("ZED_HEADLESS", None)
-    process = subprocess.Popen([executable, "--ignored", "--exact", "snapshots::render_window",
-                                "--nocapture"], cwd=directory, env=env)
+    process = subprocess.Popen([executable], cwd=directory, env=env)
     try:
         image = None
         previous = None
@@ -140,6 +137,15 @@ def compare(image, relative):
         delta = ImageChops.difference(expected, image)
         if not delta.getbbox():
             return True
+        # Two hosts with the same Mesa version consistently round a few
+        # blended edges differently. Require the exact reviewed pair of RGB
+        # buffers. A single new value in either image invalidates the match.
+        if max(high for _, high in delta.getextrema()) == 1:
+            digest = hashlib.sha256(expected.tobytes() + image.tobytes()).hexdigest()
+            pair = f"{digest} {relative.as_posix()}"
+            if pair in ROUNDING:
+                return True
+            print(f"Unrecognized rounding: {pair}", flush=True)
         mask = ImageChops.lighter(ImageChops.lighter(delta.getchannel(0), delta.getchannel(1)),
                                  delta.getchannel(2)).point(lambda value: 255 if value else 0)
         overlay = ImageOps.grayscale(image).convert("RGB")
@@ -163,13 +169,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, window_manager():
         directory = Path(tmp)
         install_fallback_fonts(directory)
-        # A one-second stereo IEEE-float take, in the engine's on-disk format.
-        data = bytes(8000 * 2 * 4)
-        fmt = struct.pack("<HHIIHH", 3, 2, 8000, 64000, 8, 32)
-        (directory / "take.wav").write_bytes(b"RIFF" + struct.pack("<I", 36 + len(data))
-                                              + b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
-                                              + b"data" + struct.pack("<I", len(data)) + data)
         subprocess.run(["xdotool", "mousemove", "0", "0"], check=True)
+        # Without half conversion support the original shader fails to compile.
+        # A blank or single-colour frame fails the settled-frame check.
+        capture(executable, directory, "mixer", "en", cpu="sse2")
         for relative in sorted(cases):
             image = capture(executable, directory, relative.stem, relative.parent.name)
             save(image, OUTPUT / "actual" / relative)

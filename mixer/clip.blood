@@ -1,0 +1,176 @@
+namespace orvia
+
+shareable extern service Storage {
+    fn open(name: [u8], mode: u32) -> u64 = "orvia_file_open"
+    fn close(file: u64) = "orvia_file_close"
+    fn size(file: u64) -> u64 = "orvia_file_size"
+    fn read(file: u64, at: u64, mut bytes: [u8]) -> u32 = "orvia_file_read"
+    fn write(file: u64, at: u64, bytes: [u8]) -> u32 = "orvia_file_write"
+    fn samples(file: u64, at: u64, mut samples: [f32]) -> u32 = "orvia_file_samples"
+    fn save(file: u64, at: u64, samples: [f32]) -> u32 = "orvia_file_save"
+}
+
+const WAV_HEADER: u64 = 68
+const MAX_FRAMES: u64 = (4294967295-128)/8
+
+@derive(Copy)
+struct Clip {
+    file: u64 = 0
+    offset: u64 = WAV_HEADER
+    frames: u64 = 0
+    rate: u64 = mix.RATE
+}
+
+fn Clip.reset(mut c: Clip) needs { Storage } {
+    Storage.close(c.file)
+    c = Clip {}
+}
+
+fn Clip.duration(c: Clip) -> f32 { c.frames.to_f32()/c.rate.to_f32() }
+
+fn Clip.read(c: Clip, at: u64, mut samples: [f32]) -> bool needs { Storage } {
+    if at > c.frames || samples.len()%2 != 0 || samples.len()/2 > c.frames-at { return false }
+    Storage.samples(c.file,c.offset+8*at,mut samples) != 0
+}
+
+fn Clip.append(mut c: Clip, samples: [f32]) -> bool needs { Storage } {
+    if samples.len()%2 != 0 || samples.len()/2 > MAX_FRAMES-c.frames { return false }
+    if Storage.save(c.file,c.offset+8*c.frames,samples) == 0 { return false }
+    c.frames += samples.len()/2
+    true
+}
+
+fn put_size(mut bytes: [u8], at: u64, size: u64) {
+    let length = size
+    for i in 0..4 {
+        bytes[at+i] = (length%256).to_u8()
+        length /= 256
+    }
+}
+
+// WAVE_FORMAT_EXTENSIBLE, stereo IEEE float, 48 kHz. Existing installations
+// can reopen the new takes. Declared lengths never wrap the RIFF size field.
+fn header(frames: u64) -> [u8; 68] {
+    assert frames <= MAX_FRAMES
+    let data: [u8; 68] = [
+        82,73,70,70, 0,0,0,0, 87,65,86,69, 102,109,116,32, 40,0,0,0,
+        254,255, 2,0, 128,187,0,0, 0,220,5,0, 8,0, 32,0, 22,0, 32,0,
+        3,0,0,0, 3,0,0,0, 0,0,16,0, 128,0,0,170, 0,56,155,113,
+        100,97,116,97, 0,0,0,0
+    ]
+    put_size(mut data,4,60+8*frames)
+    put_size(mut data,64,8*frames)
+    data
+}
+
+fn format_rate(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 16 { return .None }
+    let tag = std.bytes.load_u16_le(bytes,0)
+    let rate = std.bytes.load_u32_le(bytes,4).to_u64()
+    if rate < 8000 || rate > 48000 || std.bytes.load_u16_le(bytes,2) != 2 ||
+       std.bytes.load_u16_le(bytes,12) != 8 || std.bytes.load_u16_le(bytes,14) != 32 { return .None }
+    if tag == 65534 {
+        if bytes.len() < 40 || std.bytes.load_u16_le(bytes,16) < 22 { return .None }
+        let valid = std.bytes.load_u16_le(bytes,18)
+        if valid != 0 && valid != 32 { return .None }
+        let example = header(1)
+        for i in 0..16 { if bytes[24+i] != example[44+i] { return .None } }
+    } else if tag != 3 { return .None }
+    .Some(rate)
+}
+
+// Accept both classic IEEE-float and extensible takes, including old files
+// containing fact or other chunks. Validate all offsets before reading PCM.
+fn parse_clip(file: u64) -> Option<Clip> needs { Storage } {
+    let head = [0u8; 12]
+    let total = Storage.size(file)
+    if Storage.read(file,0,mut head) == 0 || std.bytes.load_u32_le(head,0) != 0x46464952 ||
+       std.bytes.load_u32_le(head,8) != 0x45564157 { return .None }
+    let end = 8+std.bytes.load_u32_le(head,4).to_u64()
+    if end > total { return .None }
+    let pos = 12u64
+    let rate = 0u64
+    let chunk = [0u8; 8]
+    while pos+8 <= end && pos < 1048576 {
+        if Storage.read(file,pos,mut chunk) == 0 { return .None }
+        let kind = std.bytes.load_u32_le(chunk,0)
+        let size = std.bytes.load_u32_le(chunk,4).to_u64()
+        pos += 8
+        if size > end-pos { return .None }
+        if kind == 0x20746d66 {
+            let fmt = [0u8; 40]
+            let n = std.num.min(size,40)
+            if Storage.read(file,pos,mut fmt[..n]) == 0 { return .None }
+            rate = format_rate(fmt[..n])?
+        }
+        if kind == 0x61746164 {
+            if rate == 0 || size == 0 || size%8 != 0 { return .None }
+            return .Some(Clip { file, offset: pos, frames: size/8, rate })
+        }
+        pos += size+size%2
+    }
+    .None
+}
+
+fn latest(dir: str) -> str needs { std.sys.Fs } {
+    let path = "$dir/recording.wav"
+    if desktop.exists(path) { return path }
+    let a = "$dir/before.wav"
+    let b = "$dir/after.wav"
+    if desktop.modified(a) > desktop.modified(b) { a }
+    else if desktop.exists(b) { b }
+    else { "" }
+}
+
+struct Draft {
+    clip: Clip = Clip {}
+    path: str = ""
+}
+
+fn Draft.begin(dir: str, save: bool) -> Option<Draft> needs { std.sys.Fs, Storage } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let path = "$dir/.take-${std.perf.now_ns()}"
+    let file = Storage.open(path,if save { 1 } else { 2 })
+    if file == 0 { return .None }
+    let d = Draft { clip: Clip { file }, path: if save { path.clone() } else { "" } }
+    if Storage.write(file,0,header(0)) == 0 { d.discard(); return .None }
+    .Some(move d)
+}
+
+fn Draft.discard(mut d: Draft) needs { Storage, std.sys.Fs } {
+    d.clip.reset()
+    if d.path != "" { let _ = desktop.remove(d.path) }
+    d.path = ""
+}
+
+fn Draft.finish(mut d: Draft, dir: str) -> Option<Clip> needs { Storage, std.sys.Fs } {
+    let c = d.clip
+    if c.frames == 0 || Storage.write(c.file,0,header(c.frames)) == 0 { return .None }
+    let checked = parse_clip(c.file)?
+    if checked.frames != c.frames { return .None }
+    if d.path != "" {
+        try { std.sys.Fs.rename(d.path,"$dir/recording.wav")? } catch { std.sys.IoError { .. } => return .None }
+    }
+    d.path = ""
+    d.clip = Clip {}
+    .Some(checked)
+}
+
+test "WAV size bounds and float format, including old sample rates" {
+    let data = header(MAX_FRAMES)
+    assert std.bytes.load_u32_le(data,4).to_u64() == 60+8*MAX_FRAMES
+    assert std.bytes.load_u32_le(data,64).to_u64() == 8*MAX_FRAMES
+    assert format_rate(data[20..60]) == Option.Some(48000u64)
+    put_size(mut data,24,44100)
+    assert format_rate(data[20..60]) == Option.Some(44100u64)
+    data[38] = 24
+    assert format_rate(data[20..60]) is .None
+    data[38] = 32
+    data[44] = 1
+    assert format_rate(data[20..60]) is .None
+    data[20] = 3
+    data[21] = 0
+    assert format_rate(data[20..36]) == Option.Some(44100u64)
+    data[22] = 1
+    assert format_rate(data[20..36]) is .None
+}

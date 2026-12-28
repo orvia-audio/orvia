@@ -1,0 +1,21 @@
+namespace engine
+
+extern service Tray {
+    fn poll(japanese: u32, timeout_ms: u32) -> u32 = "orvia_tray_poll"
+    fn close() = "orvia_tray_close"
+}
+
+// Run the platform menu on the main thread. DSP and playback are independent
+// of menu tracking, and a headless engine works without a desktop session.
+fn Supervisor.menu(s: Supervisor, ms: u32) -> bool needs { Tray, desktop.Shell, std.sys.Fs } {
+    let ja = s.language == "japanese" || (s.language == "system" && s.system_ja)
+    match Tray.poll(if ja { 1 } else { 0 },ms) {
+        1 => { let _ = desktop.Shell.launch(0) }
+        2 => {
+            let _ = desktop.atomic("${s.dir}/close-window","1")
+            return false
+        }
+        _ => ()
+    }
+    true
+}

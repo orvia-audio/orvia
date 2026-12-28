@@ -1,0 +1,109 @@
+namespace mix
+
+test "zero dB passes delayed PCM exactly and changing the limit does not allocate" {
+    provide { Kernels } {
+        let d = DeepFilter.new(0)
+        let x = [0.0f32; 480]
+        let y = [0.0f32; 480]
+        let start = std.perf.heap_allocs()
+        for i in 0..14 {
+            for j in 0..480 {
+                x[j] = (j+1).to_f32() / 1024.0
+                y[j] = -x[j]
+            }
+            d.process(mut x, mut y, true, false, if i < 6 { 0 } else { 100 })
+            for j in 0..480 {
+                if i < 3 { assert x[j] == 0.0 && y[j] == 0.0 }
+                if i >= 3 && i < 9 { assert x[j] == (j+1).to_f32()/1024.0 && y[j] == -x[j] }
+                assert x[j].is_finite() && y[j].is_finite()
+            }
+        }
+        assert std.perf.heap_allocs() == start
+    }
+}
+
+test "model layout consumes all packed weights and runs both precisions" {
+    provide { Kernels } {
+        let w = Network.load()
+        let x = [0.0f32; 512]
+        let y = [0.0f32; 256]
+        w.enc_in.grouped(x[0..512], mut y[0..256])
+        w.erb_in.grouped(x[0..512], mut y[0..256])
+        for v in y { assert v == 0.0 }
+    }
+}
+
+test "FFT has the expected sign, scale, frequency and reconstruction" {
+    let sizes: [u64; 4] = [256, 960, 4096, 8192]
+    for n in sizes {
+        let plan = Fourier.new(n)
+        let wave = Vec.filled(n, 0.0f32)
+        let bins = Vec.filled(n/2+1, Complex {})
+        let output = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            wave[i] = (f64.TAU * 7.0 * i.to_f64() / n.to_f64()).sin().to_f32() + 0.125
+        }
+        plan.forward(wave.view_of(), mut bins.slice_mut(0,n/2+1), 1.0/n.to_f32())
+        assert (bins[0].re - 0.125).abs() < 0.000001
+        assert (bins[7].im + 0.5).abs() < 0.000001
+        plan.inverse(bins.view_of(), mut output.slice_mut(0,n))
+        for i in 0..n { assert (wave[i] - output[i]).abs() < 0.000001 }
+    }
+}
+
+test "an odd-position impulse reaches every bin with the analytical phase" {
+    let sizes: [u64; 3] = [256,960,8192]
+    for n in sizes {
+        let plan = Fourier.new(n)
+        let x = Vec.filled(n,0.0f32)
+        let bins = Vec.filled(n/2+1,Complex {})
+        x[143] = 1.0
+        plan.forward(x.view_of(),mut bins.view_of_mut(),1.0)
+        for k in 0..n/2+1 {
+            let angle = -143.0*f64.TAU*k.to_f64()/n.to_f64()
+            assert (bins[k].re-angle.cos().to_f32()).abs() < 0.000002
+            assert (bins[k].im-angle.sin().to_f32()).abs() < 0.000002
+        }
+        plan.inverse(bins.view_of(),mut x.view_of_mut())
+        for i in 0..n {
+            let expected = if i == 143 { 1.0f32 } else { 0.0 }
+            assert (x[i]/n.to_f32()-expected).abs() < 0.000001
+        }
+    }
+}
+
+test "tone gain ramps over a block and clamps its target" {
+    let d = Dynamics.new(Tone {})
+    assert d.bypassed()
+    d.configure(Tone { gain_percent: 300 })
+    let x = [0.25f32; 960]
+    let y = d.process(mut x[0..960], false, true)
+    assert x[0] > 0.25 && x[0] < 0.251
+    assert x[959] == 0.5 && y == 0.5
+}
+
+test "compressor links channels and releases across quiet blocks" {
+    let d = Dynamics.new(Tone { compressor_ratio: 4 })
+    let x = [0.0f32; 960]
+    for i in 0..480 { x[i*2] = 0.8; x[i*2+1] = -0.4 }
+    let _ = d.process(mut x[0..960], false, true)
+    assert x[958] < 0.4 && x[958] == -2.0*x[959]
+    let quiet = [0.1f32; 960]
+    let _ = d.process(mut quiet[0..960], false, false)
+    assert quiet[0] < quiet[959] && quiet[959] < 0.1
+}
+
+test "independent low cut removes DC and settles on silence" {
+    let d = Dynamics.new(Tone { low_cut_hz: 110 })
+    for _i in 0..20 {
+        let dc = [0.0f32; 960]
+        for i in 0..480 { dc[2*i] = 0.1 }
+        let _ = d.process(mut dc[0..960], false, true)
+        assert dc[959] == 0.0
+    }
+    for _i in 0..170 {
+        let silence = [0.0f32; 960]
+        let _ = d.process(mut silence[0..960], false, false)
+    }
+    assert d.filter.left == Pole {}
+}

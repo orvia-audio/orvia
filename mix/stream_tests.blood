@@ -1,0 +1,131 @@
+namespace mix
+
+test "the noise estimator's 256 point transform preserves phase and amplitude" {
+    provide { Kernels } {
+        let plan = WebFourier.new()
+        let frames = [0.0f32; 256]
+        let bins = [Complex {}; 129]
+        frames[143] = 1.0
+        plan.forward(frames,mut bins)
+        for i in 0..129 {
+            let angle = 143.0*f64.TAU*i.to_f64()/256.0
+            assert (bins[i].re-angle.cos().to_f32()).abs() < 0.000002
+            assert (bins[i].im-angle.sin().to_f32()).abs() < 0.000002
+        }
+        plan.inverse(bins,mut frames)
+        for i in 0..256 {
+            let expected = if i == 143 { 1.0f32 } else { 0.0 }
+            assert (frames[i]-expected).abs() < 0.000001
+        }
+    }
+}
+
+test "invalid input never contaminates silence or meters" {
+    provide { Kernels } {
+        let methods: [Method; 4] = [.Off,.DeepFilterNet3,.RnNoise,.WebRtc]
+        for method in methods {
+            let p = Processor.new(Controls { method })
+            for j in 0..8 {
+                let frames = [0.0f32; 960]
+                for i in 0..480 {
+                    frames[2*i] = f32.from_bits(0x7fc00000)
+                    frames[2*i+1] = f32.from_bits(if j < 4 { 0xff800000u32 } else { 0x7f800000u32 })
+                }
+                assert p.process(mut frames,true) == Levels {}
+                for v in frames { assert v == 0.0 }
+            }
+        }
+    }
+}
+
+test "mono streams split during a ramp and keep independent histories without allocation" {
+    provide { Kernels } {
+        let methods: [Method; 3] = [.DeepFilterNet3,.RnNoise,.WebRtc]
+        let points: [u64; 4] = [0,11,20,31]
+        for method in methods {
+            for split in points {
+                let controls = Controls { method, limit_db: 12 }
+                let live = Processor.new(controls)
+                let independent = Processor.new(controls)
+                independent.linked = false
+                let start = std.perf.heap_allocs()
+                for n in 0..64 {
+                    if n+1 == split || (n == 0 && split == 0) {
+                        let tone = Tone { gain_percent: 125, low_cut_hz: 100, compressor_ratio: 3 }
+                        live.adjust(tone,35)
+                        independent.adjust(tone,35)
+                    }
+                    let block = [0.0f32; 960]
+                    for i in 0..480 {
+                        let x = if n >= 10 && n < 28 { 0.0f32 }
+                                else { ((480*n+i).to_f32()*0.055).sin()*0.1 }
+                        block[2*i] = x
+                        block[2*i+1] = x
+                    }
+                    if n == split { block[959] += 0.002 }
+                    let reference = block
+                    let expected = independent.process(mut reference,true)
+                    let actual = live.process(mut block,n%5 == 0)
+                    assert live.linked == (n < split)
+                    if n%5 == 0 { assert actual == expected }
+                    for i in 0..960 { assert block[i].to_bits() == reference[i].to_bits() }
+                }
+                assert std.perf.heap_allocs() == start
+            }
+        }
+    }
+}
+
+test "delayed meters resume with the right input even when gain changes unobserved" {
+    provide { Kernels } {
+        let methods: [Method; 4] = [.Off,.DeepFilterNet3,.RnNoise,.WebRtc]
+        for method in methods {
+            let p = Processor.new(Controls { method, average: true, limit_db: 0 })
+            let delay = if method is .Off { 0u64 } else if method is .DeepFilterNet3 { 3u64 } else { 1u64 }
+            for n in 0..12 {
+                let block = [0.0f32; 960]
+                block[0] = (n+1).to_f32()/32.0
+                if n == 4 { p.adjust(Tone { gain_percent: 150 },0) }
+                let m = p.process(mut block,n == 11)
+                if n == 11 {
+                    assert m.before.peak == (12-delay).to_f32()/64.0
+                    assert m.output == meter(block).peak
+                    if method is .DeepFilterNet3 || method is .Off {
+                        assert m.before == m.after
+                        assert m.output == 1.5*m.after.peak
+                    }
+                }
+                for i in 0..480 { assert block[2*i] == block[2*i+1] }
+            }
+        }
+    }
+}
+
+test "all denoisers halve the energy of the reference stationary noise" {
+    provide { Kernels } {
+        let methods: [Method; 3] = [.DeepFilterNet3,.RnNoise,.WebRtc]
+        for method in methods {
+            let p = Processor.new(Controls { method, average: true })
+            let state = 17u64
+            let before = 0.0f32
+            let after = 0.0f32
+            for n in 0..250 {
+                let block = [0.0f32; 960]
+                for i in 0..480 {
+                    state = (state*1664525+1013904223) & 0xffffffff
+                    // Interpret the original test vector as signed two's-complement.
+                    let s = if state >= 2147483648 { state.to_i64()-4294967296 } else { state.to_i64() }
+                    block[2*i] = 0.05*(s.to_f32()/2147483648.0)
+                    block[2*i+1] = block[2*i]
+                }
+                let energy = meter(block).power
+                let _ = p.process(mut block,false)
+                if n >= 150 {
+                    before += energy
+                    after += meter(block).power
+                }
+            }
+            assert after < before*0.5
+        }
+    }
+}

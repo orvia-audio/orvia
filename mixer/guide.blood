@@ -1,0 +1,215 @@
+namespace orvia
+
+@derive(Copy, Eq)
+enum Setup { None, Suppression, Tone }
+
+@derive(Copy, Eq)
+enum Step { Intro, Opening, Room, Pause, Read, Analyzing, Preview, Restoring, Ready, Failed }
+
+struct Guidance {
+    kind: Setup = .None
+    stage: Step = .Intro
+    baseline: desktop.Settings = desktop.Settings {}
+    clips: [Clip; 3] = [Clip {}; 3]
+    phrase: u64 = 1
+    since: u64 = 0
+    ending: u64 = 0
+    trial: Option<desktop.Stamp> = .None
+    refreshed: u64 = 0
+    restoring: desktop.Stamp = desktop.Stamp {}
+    failure: str = ""
+    tone: mix.Tone = mix.Tone {}
+    suggested: mix.Recommendation = mix.Recommendation {}
+}
+
+fn Guidance.active(g: Guidance) -> bool { !(g.kind is .None) }
+fn Guidance.busy(g: Guidance) -> bool {
+    g.active() && !(g.stage is .Intro | .Ready | .Failed)
+}
+
+fn Guidance.valid(g: Guidance, prefs: desktop.Settings) -> bool {
+    prefs.same_mix(g.baseline) && (g.kind is .Tone || prefs.method() is .DeepFilterNet3)
+}
+
+fn Guidance.apply(g: Guidance, mut prefs: desktop.Settings) -> bool {
+    if !(g.stage is .Ready) || !g.valid(prefs) { return false }
+    match g.kind {
+        .Tone => prefs.set_tone(g.tone)
+        .Suppression => prefs.deep_filter_limit_db = g.suggested.limit_db
+        .None => return false
+    }
+    true
+}
+
+fn Panel.changed(s: Panel) -> str {
+    if s.guide.kind is .Suppression {
+        return s.t("The audio route or mix changed. Record again.","音声経路またはミックス設定が変わりました。録り直してください。")
+    }
+    s.t("The mix changed. Record again.","ミックス設定が変わりました。録り直してください。")
+}
+
+fn Panel.trial_path(s: Panel) -> str { "${s.dir}/suppression-audition.json" }
+
+fn Panel.refresh_trial(mut s: Panel, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let refreshed = desktop.Stamp.from_ns(desktop.wall_ns())
+    if s.guide.trial is .Some(issued) {
+        if now < s.guide.refreshed+3000000000 { return true }
+        let .Some(existing) = desktop.audition(s.dir) else { return false }
+        if existing.started != issued || !existing.active(s.prefs,refreshed.ns()) { return false }
+    }
+    let mode = s.guide.kind
+    let trial = desktop.Audition {
+        started: s.guide.trial ?? refreshed
+        refreshed
+        baseline: s.guide.baseline.clone()
+        limit_db: if mode is .Suppression { .Some(s.guide.suggested.limit_db) } else { .None }
+        tone: if mode is .Tone { .Some(mix.Tone {}) } else { .None }
+    }
+    if !trial.active(s.prefs,refreshed.ns()) || !desktop.atomic(s.trial_path(),std.json.encode<desktop.Audition>(trial)) {
+        return false
+    }
+    s.guide.trial = .Some(trial.started)
+    s.guide.refreshed = now
+    true
+}
+
+fn Panel.restore(mut s: Panel) needs { std.sys.Fs } {
+    if s.guide.trial is .Some(issued) {
+        s.guide.restoring = issued
+        if desktop.audition(s.dir) is .Some(data) && data.started == issued {
+            let _ = desktop.remove(s.trial_path())
+        }
+        s.guide.trial = .None
+    }
+}
+
+fn Panel.end_guide(mut s: Panel) needs { Storage, desktop.Audio, std.sys.Fs } {
+    s.restore()
+    s.player.stop()
+    s.capture.discard()
+    s.receiver.discard()
+    s.take.reset()
+    for clip in mut s.guide.clips { clip.reset() }
+}
+
+fn Panel.failed(mut s: Panel, reason: str) needs { Storage, desktop.Audio, std.sys.Fs } {
+    s.end_guide()
+    s.guide.stage = .Failed
+    s.guide.failure = reason.clone()
+}
+
+fn Panel.open_guide(mut s: Panel, kind: Setup) needs { Storage, desktop.Audio, std.sys.Fs } {
+    let previous = s.guide.kind
+    s.leave_audio()
+    s.picker = .None
+    s.error = ""
+    s.guide = Guidance { kind, baseline: s.prefs.clone() }
+    if !(previous is .Suppression && kind is .Suppression) { s.speaker = s.prefs.monitor.clone() }
+    s.page = if kind is .Tone { .Mixer } else { .Mic }
+    s.last_poll = 0
+}
+
+fn Panel.start_input(mut s: Panel, kind: CaptureKind, physical: bool) -> bool
+        needs { desktop.Audio, Storage, std.sys.Fs } {
+    let port = if physical { desktop.Port.Input } else { desktop.Port.Receiver }
+    let id = if physical { s.prefs.input.clone() } else { s.source.clone() }
+    let .Ok(device) = try desktop.find(s.devices.view_of(),port,id) else { return false }
+    s.capture.start(s.test_dir(),device,kind)
+}
+
+fn Panel.start_guide(mut s: Panel) needs { desktop.Audio, Storage, std.sys.Fs, std.sys.Clock } {
+    s.devices = desktop.devices()
+    let speaker = s.speaker.clone()
+    s.mic_devices()
+    if s.guide.kind is .Suppression { s.speaker = move speaker }
+    if s.source is .None {
+        s.failed(s.t("Check the recording endpoint in Devices.","デバイス画面で仮想マイクの録音側を確認してください。"))
+        return
+    }
+    if s.prefs.gain_percent == 0 {
+        if s.guide.kind is .Tone {
+            s.failed(s.t("Raise the output gain before recording.","録音するには出力ゲインを上げてください。"))
+        } else {
+            s.failed(s.t("Raise the output gain to hear a preview.","プレビューを聴くには出力ゲインを上げてください。"))
+        }
+        return
+    }
+    if !(s.status is .Some(st) && st.version == s.version && s.streaming()) {
+        s.failed(s.t("Connect the virtual output and start the matching audio engine.",
+                     "仮想出力を接続し、同じバージョンの音声エンジンを起動してください。"))
+        return
+    }
+    let now = std.perf.now_ns()
+    s.guide.since = now
+    if s.guide.kind is .Tone {
+        s.guide.stage = .Opening
+        if !s.refresh_trial(now) { s.failed(s.changed()) }
+    } else {
+        s.guide.stage = .Room
+        if !s.start_input(.Room,true) { s.failed(s.stalled()) }
+    }
+}
+
+fn Panel.stalled(s: Panel) -> str {
+    s.t("Microphone disconnected or stalled.","マイクから音声が届いていません。")
+}
+
+fn Panel.continue_guide(mut s: Panel) needs { desktop.Audio, Storage, std.sys.Fs, std.sys.Clock } {
+    if !(s.guide.kind is .Tone) { return }
+    if s.guide.stage is .Intro | .Failed {
+        s.open_guide(.Tone)
+        s.start_guide()
+    } else if s.guide.stage is .Room && s.capture.duration() >= 0.5 {
+        let .Some(room) = s.capture.finish(s.test_dir()) else { s.failed(s.stalled()); return }
+        s.guide.clips[0] = room
+        s.guide.stage = .Read
+        if !s.start_input(.Voice,false) { s.failed(s.stalled()) }
+    }
+}
+
+fn Panel.play_choice(mut s: Panel, recommended: bool) needs { desktop.Audio } {
+    if !(s.guide.stage is .Ready) { return }
+    if s.player.active() && s.guide.kind is .Suppression { s.player.stop(); return }
+    let ok = if s.guide.kind is .Tone {
+        let tone = if recommended { s.guide.tone } else { s.guide.baseline.tone() }
+        s.play_audio(s.guide.clips[1],s.guide.clips[0],tone,recommended)
+    } else {
+        s.play_audio(s.take,Clip {},mix.Tone {},true)
+    }
+    if !ok { s.error = s.t("Check the playback device.","再生先を確認してください。") }
+    else { s.error = "" }
+}
+
+fn Panel.commit_guide(mut s: Panel) needs { Storage, std.sys.Fs, desktop.Audio } {
+    if !(s.guide.stage is .Ready) { return }
+    let saved = desktop.update(s.dir) { mut prefs => s.guide.apply(mut prefs) }
+    if saved is .Some(next) {
+        s.prefs = next.clone()
+        s.leave_audio()
+        s.page = .Mixer
+        s.error = ""
+    } else if desktop.load(s.dir) is .Some(p) && !s.guide.valid(p) {
+        s.prefs = p.clone()
+        s.failed(s.changed())
+    } else { s.error = s.t("Could not save settings","設定を保存できませんでした") }
+}
+
+test "stale recommendations cannot overwrite a more recent edit" {
+    let initial = desktop.Settings { deep_filter_limit_db: 18, gain_percent: 75 }
+    let trial = Guidance { kind: .Suppression, stage: .Ready, baseline: initial.clone(),
+                           suggested: mix.Recommendation { limit_db: 12 } }
+    let p = initial.clone()
+    p.mixing = "average"
+    assert !trial.apply(mut p) && p.deep_filter_limit_db == 18
+    p = initial.clone()
+    p.monitor = .Some("headphones")
+    p.language = "japanese"
+    assert trial.apply(mut p) && p.deep_filter_limit_db == 12
+    assert p.monitor == Option.Some("headphones") && p.language == "japanese" && p.gain_percent == 75
+    trial.kind = .Tone
+    trial.tone = mix.Tone { gain_percent: 135, low_cut_hz: 65 }
+    assert !trial.apply(mut p)
+    p.deep_filter_limit_db = 18
+    assert trial.apply(mut p)
+    assert p.gain_percent == 135 && p.deep_filter_limit_db == 18 && p.low_cut_hz == 65
+}

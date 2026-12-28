@@ -1,0 +1,119 @@
+namespace mix
+
+// The quantile estimator compares the same bins for hundreds of blocks.
+// Rounding one magnitude in the opposite direction near a comparison can
+// move a threshold. Keep the 256-point WebRTC transform's radix-4 order,
+// including its positive analysis phase and half-scaled reconstruction.
+struct WebFourier {
+    fused: bool
+    reverse: [u8; 128] = [0; 128]
+    rotations: [Complex; 96] = [Complex {}; 96]
+    correction: [Complex; 64] = [Complex {}; 64]
+}
+
+fn WebFourier.new() -> WebFourier needs { Kernels } {
+    let p = WebFourier { fused: std.os.host_cpu() is .Aarch64 }
+    for i in 1..128 { p.reverse[i] = (p.reverse[i/2] >> 1) | ((i%2).to_u8() << 6) }
+    let phase = [Complex {}; 64]
+    let table = [0.0f32; 66]
+    Kernels.phases(f32.PI/128.0,mut table)
+    for i in 0..33 {
+        let a = table[2*i]
+        let b = table[2*i+1]
+        phase[i] = Complex { re: a, im: b }
+        if i > 0 && i < 32 { phase[64-i] = Complex { re: b, im: a } }
+    }
+    for i in 1..64 {
+        p.correction[i] = Complex { re: 0.5-0.5*phase[i].im, im: 0.5*phase[i].re }
+    }
+    for group in 0..32 {
+        let a = phase[p.reverse[group].to_u64()/2]
+        let b = phase[p.reverse[group/2].to_u64()/2]
+        let twice = if group%2 == 0 { b } else { Complex { re: -b.im, im: b.re } }
+        p.rotations[3*group] = a
+        p.rotations[3*group+1] = twice
+        p.rotations[3*group+2] = if p.fused {
+            Complex { re: (-2.0*twice.im).fma(a.im,a.re), im: (2.0*twice.im).fma(a.re,-a.im) }
+        } else { Complex {
+            re: a.re - 2.0*twice.im*a.im
+            im: 2.0*twice.im*a.re - a.im
+        } }
+    }
+    p
+}
+
+// On arm64 the original butterflies round the real term and the final
+// subtraction as one operation. Use the separate form on baseline x64.
+@inline fn WebFourier.rotate(p: WebFourier, w: Complex, z: Complex) -> Complex {
+    if p.fused {
+        Complex { re: w.re.fma(z.re,-w.im*z.im), im: w.re.fma(z.im,w.im*z.re) }
+    } else { w.product(z) }
+}
+
+fn WebFourier.transform(p: WebFourier, mut x: [Complex]) {
+    let step = 1u64
+    while step <= 16 {
+        for group in 0..32/step {
+            let j = group*step*4
+            let w = p.rotations[group*3]
+            let w2 = p.rotations[group*3+1]
+            let w3 = p.rotations[group*3+2]
+            for i in j..j+step {
+                let a = x[i].plus(x[i+step])
+                let b = x[i].minus(x[i+step])
+                let c = x[i+2*step].plus(x[i+3*step])
+                let d = x[i+2*step].minus(x[i+3*step]).minus_i()
+                let first = b.minus(d)
+                let last = b.plus(d)
+                x[i] = a.plus(c)
+                x[i+2*step] = p.rotate(w2,a.minus(c))
+                if group == 1 {
+                    x[i+step] = Complex { re: first.re-first.im, im: first.re+first.im }.scaled(w.re)
+                    x[i+3*step] = Complex { re: -last.im-last.re, im: last.re-last.im }.scaled(w.re)
+                } else {
+                    x[i+step] = p.rotate(w,first)
+                    x[i+3*step] = p.rotate(w3,last)
+                }
+            }
+        }
+        step *= 4
+    }
+    for i in 0..64 {
+        let a = x[i]
+        x[i] = a.plus(x[i+64])
+        x[i+64] = a.minus(x[i+64])
+    }
+}
+
+fn WebFourier.forward(p: WebFourier, input: [f32], mut x: [Complex]) {
+    for i in 0..128 {
+        x[p.reverse[i].to_u64()] = Complex { re: input[2*i], im: input[2*i+1] }
+    }
+    p.transform(mut x)
+    x[128] = Complex { re: x[0].re-x[0].im }
+    x[0] = Complex { re: x[0].re+x[0].im }
+    for i in 1..64 {
+        let other = 128-i
+        let z = p.rotate(p.correction[i],x[i].minus(x[other].conjugate()))
+        x[i] = x[i].minus(z)
+        x[other] = x[other].plus(z.conjugate())
+    }
+}
+
+fn WebFourier.inverse(p: WebFourier, bins: [Complex], mut data: [f32]) {
+    let x = [Complex {}; 128]
+    let imag = 0.5*(bins[0].re-bins[128].re)
+    x[0] = Complex { re: bins[0].re-imag, im: -imag }
+    x[1] = bins[64].conjugate()
+    for i in 1..64 {
+        let other = 128-i
+        let z = p.rotate(p.correction[i].conjugate(),bins[i].minus(bins[other].conjugate()))
+        x[p.reverse[i].to_u64()] = bins[i].minus(z).conjugate()
+        x[p.reverse[other].to_u64()] = bins[other].conjugate().plus(z)
+    }
+    p.transform(mut x)
+    for i in 0..128 {
+        data[2*i] = x[i].re/128.0
+        data[2*i+1] = -x[i].im/128.0
+    }
+}

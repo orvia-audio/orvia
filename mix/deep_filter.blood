@@ -1,0 +1,280 @@
+namespace mix
+
+// Widths of the 32 model bands in a 481-bin, 50 Hz/bin spectrum.
+const ERB: [u64; 32] = [
+    2,2,2,2,2,2,2,2,2,2,2,2,2,5,5,7,7,8,10,12,13,15,18,20,24,28,31,37,42,50,56,67
+]
+
+@derive(Copy)
+struct Ramp { value: f32, start: f32, target: f32, remaining: u64 = 0 }
+
+fn Ramp.fixed(x: f32) -> Ramp { Ramp { value: x, start: x, target: x } }
+
+fn Ramp.to(mut ramp: Ramp, target: f32) {
+    if target != ramp.target {
+        ramp.start = ramp.value
+        ramp.target = target
+        ramp.remaining = 960
+    }
+}
+
+fn Ramp.next(mut ramp: Ramp) -> f32 {
+    if ramp.remaining > 0 {
+        ramp.remaining -= 1
+        let end = ramp.target.to_f64()
+        ramp.value = (end + (ramp.start.to_f64()-end)*(ramp.remaining.to_f64()/960.0)).to_f32()
+    }
+    ramp.value
+}
+
+fn wet(db: u16) -> f32 {
+    if db >= 100 { 1.0 } else { 1.0 - 10.0f32.pow(-db.to_f32()/20.0) }
+}
+
+@derive(Copy)
+struct FilterHistory {
+    rnn: Recurrent = Recurrent {}
+    mean: [f32; 32] = [0.0; 32]
+    norm: [f32; 96] = [0.0; 96]
+    input: [f32; 480] = [0.0; 480]
+    overlap: [f32; 480] = [0.0; 480]
+    spectra: [Complex; 1443] = [Complex {}; 1443]
+    low: [Complex; 288] = [Complex {}; 288]
+}
+
+fn FilterHistory.fresh() -> FilterHistory {
+    let h = FilterHistory {}
+    for i in 0..32 { h.mean[i] = -60.0 + i.to_f32()*(-30.0/31.0) }
+    for i in 0..96 { h.norm[i] = 0.001 + i.to_f32()*((0.0001f32-0.001)/95.0) }
+    h
+}
+
+fn FilterHistory.features(mut h: FilterHistory) {
+    let bins = h.spectra[962..1443]
+    for j in 0..68 { h.rnn.erb[j] = h.rnn.erb[j+34] }
+    for j in 0..392 { h.rnn.spec[j] = h.rnn.spec[j+196] }
+    let at = 0u64
+    let alpha = 0.99f32
+    for i in 0..32 {
+        let width = ERB[i]
+        let scale = 1.0 / width.to_f32()
+        let power = 0.0f32
+        for j in 0..width { power += bins[at+j].power()*scale }
+        let db = (power+1.0e-10).log10()*10.0
+        h.mean[i] = db*(1.0-alpha) + h.mean[i]*alpha
+        h.rnn.erb[69+i] = (db-h.mean[i])/40.0
+        at += width
+    }
+    for i in 0..96 {
+        let z = bins[i]
+        h.norm[i] = (z.power().sqrt()*(1.0-alpha)+h.norm[i]*alpha).max(2.0*f32.MIN_POSITIVE)
+        let scale = h.norm[i].sqrt()
+        h.rnn.spec[393+i] = z.re/scale
+        h.rnn.spec[491+i] = z.im/scale
+    }
+}
+
+fn FilterHistory.analyze(mut h: FilterHistory, mut fft: Fourier, win: [f32], input: [f32]) {
+    for j in 0..962 { h.spectra[j] = h.spectra[j+481] }
+    for j in 0..192 { h.low[j] = h.low[j+96] }
+    // Retain the unmasked target across skipped deep filtering stages.
+    for j in 0..96 { h.low[192+j] = h.spectra[j] }
+    let time = [0.0f32; 960]
+    for j in 0..480 {
+        time[j] = h.input[j]*win[j]
+        time[480+j] = input[j]*win[480+j]
+        h.input[j] = input[j]
+    }
+    fft.forward(time, mut h.spectra[962..1443], 1.0/960.0)
+    h.features()
+}
+
+fn FilterHistory.filter(mut h: FilterHistory, coefs: [f32]) {
+    for f in 0..96 {
+        let sum = Complex {}
+        for tap in 0..5 {
+            let z = if tap < 3 { h.low[tap*96+f] } else { h.spectra[(tap-2)*481+f] }
+            let at = f*10+tap*2
+            sum = sum.plus(z.product(Complex { re: coefs[at], im: coefs[at+1] }))
+        }
+        h.spectra[f] = sum
+    }
+}
+
+fn FilterHistory.synthesize(mut h: FilterHistory, mut fft: Fourier, win: [f32], mut output: [f32]) {
+    let time = [0.0f32; 960]
+    fft.inverse(h.spectra[0..481], mut time)
+    for j in 0..480 {
+        output[j] = time[j]*win[j] + h.overlap[j]
+        h.overlap[j] = time[j+480]*win[j+480]
+    }
+}
+
+@derive(Copy)
+struct DeepState {
+    model: FilterHistory
+    edges: MaskEdges = MaskEdges {}
+    dry: [f32; 1440] = [0.0; 1440]
+    head: u64 = 0
+    strength: Ramp
+    fade: Ramp = Ramp.fixed(1.0)
+    silence: u64 = 0
+    sleeping: bool = false
+    warming: u64 = 0
+}
+
+struct DeepChannel {
+    stream: Box<DeepState>
+    net: Encoding = Encoding {}
+    snr: f32 = -15.0
+    active: bool = false
+}
+
+fn DeepChannel.new(limit: u16) -> DeepChannel {
+    DeepChannel { stream: Box.new(DeepState { model: FilterHistory.fresh(), strength: Ramp.fixed(wet(limit)) }) }
+}
+
+fn DeepChannel.start(mut ch: DeepChannel, model: Network, mut scratch: Scratch, mut fft: Fourier,
+                     win: [f32], x: [f32], strength: f32, enabled: bool) needs { Kernels } {
+    ch.active = false
+    ch.snr = -15.0
+    if !enabled { return }
+    let s = ch.stream.view_of_mut()
+    s[0].strength.to(strength)
+    let silent = true
+    for v in x { if v != 0.0 { silent = false; break } }
+    s[0].silence = if silent { s[0].silence+1 } else { 0 }
+    if (s[0].strength.value == 0.0 && strength == 0.0 && s[0].strength.remaining == 0) || s[0].silence > 6 {
+        if !s[0].sleeping {
+            s[0].model = FilterHistory.fresh()
+            s[0].fade = Ramp.fixed(0.0)
+            s[0].sleeping = true
+        }
+    } else if s[0].sleeping && strength > 0.0 && !silent {
+        s[0].warming = 3
+        s[0].sleeping = false
+    }
+    if s[0].sleeping { return }
+    ch.active = true
+    s[0].model.analyze(mut fft, win, x)
+    ch.net.prepare(model, s[0].model.rnn, mut scratch)
+}
+
+fn DeepChannel.needs_mask(ch: DeepChannel) -> bool { ch.active && ch.snr >= -10.0 && ch.snr <= 30.0 }
+fn DeepChannel.needs_df(ch: DeepChannel) -> bool { ch.needs_mask() && ch.snr <= 20.0 }
+
+fn DeepChannel.finish(mut ch: DeepChannel, model: Network, mut scratch: Scratch, mut fft: Fourier,
+                      win: [f32], mut x: [f32]) needs { Kernels } {
+    let mask = ch.needs_mask()
+    let deep = ch.needs_df()
+    let s = ch.stream.view_of_mut()
+    let y = [0.0f32; 480]
+    if ch.active {
+        if mask {
+            let gains = [0.0f32; 32]
+            let state = s[0].model.rnn.mask2
+            ch.net.mask(model,state,mut s[0].edges,mut scratch,mut gains)
+            let at = 0u64
+            for i in 0..32 {
+                for j in at..at+ERB[i] { s[0].model.spectra[j] = s[0].model.spectra[j].scaled(gains[i]) }
+                at += ERB[i]
+            }
+        } else if ch.snr < -10.0 {
+            for i in 0..481 { s[0].model.spectra[i] = Complex {} }
+        }
+        if deep {
+            let coefs = [0.0f32; 960]
+            ch.net.coefficients(model,mut s[0].model.rnn,mut scratch,mut coefs)
+            s[0].model.filter(coefs)
+        }
+        s[0].model.synthesize(mut fft, win, mut y)
+    }
+    let ready = ch.active && s[0].warming == 0
+    let head = s[0].head
+    for i in 0..480 {
+        let dry = s[0].dry[head+i]
+        s[0].dry[head+i] = x[i]
+        let strength = s[0].strength.next()
+        let amount = if ready { strength*s[0].fade.next() } else { 0.0 }
+        x[i] = dry*(1.0-amount) + y[i]*amount
+    }
+    s[0].head = (head+480)%1440
+    if ch.active && s[0].warming != 0 {
+        s[0].warming -= 1
+        if s[0].warming == 0 { s[0].fade.to(1.0) }
+    }
+}
+
+fn encode(model: Network, mut a: DeepChannel, mut b: DeepChannel) needs { Kernels } {
+    let l = a.stream.view_of_mut()
+    let r = b.stream.view_of_mut()
+    model.encoder.apply(a.net.input, mut l[0].model.rnn.encoder, b.net.input, mut r[0].model.rnn.encoder, b.active)
+    a.snr = a.net.snr(model, l[0].model.rnn)
+    if b.active { b.snr = b.net.snr(model, r[0].model.rnn) }
+}
+
+fn decode(model: Network, mut a: DeepChannel, mut b: DeepChannel, deep: bool, pair: bool) needs { Kernels } {
+    let input = if deep { model.df_in } else { model.erb_in }
+    input.grouped(a.net.embedding, mut a.net.input)
+    if pair { input.grouped(b.net.embedding, mut b.net.input) }
+    let l = a.stream.view_of_mut()
+    let r = b.stream.view_of_mut()
+    if deep {
+        model.df_gru1.apply(a.net.input, mut l[0].model.rnn.df1, b.net.input, mut r[0].model.rnn.df1, pair)
+        let left = l[0].model.rnn.df1
+        let right = r[0].model.rnn.df1
+        model.df_gru2.apply(left, mut l[0].model.rnn.df2, right, mut r[0].model.rnn.df2, pair)
+    } else {
+        model.erb1.apply(a.net.input, mut l[0].model.rnn.mask1, b.net.input, mut r[0].model.rnn.mask1, pair)
+        let left = l[0].model.rnn.mask1
+        let right = r[0].model.rnn.mask1
+        model.erb2.apply(left, mut l[0].model.rnn.mask2, right, mut r[0].model.rnn.mask2, pair)
+    }
+}
+
+pub struct DeepFilter {
+    weights: Network
+    left: DeepChannel
+    right: DeepChannel
+    fft: Fourier
+    scratch: Scratch = Scratch {}
+    window: [f32; 960]
+    limit: u16
+    strength: f32
+}
+
+fn window960() -> [f32; 960] {
+    let w = [0.0f32; 960]
+    for i in 0..960 {
+        let s = (0.5*f64.PI*(i.to_f64()+0.5)/480.0).sin()
+        w[i] = (0.5*f64.PI*s*s).sin().to_f32()
+    }
+    w
+}
+
+pub fn DeepFilter.new(limit: u16) -> DeepFilter needs { Kernels } {
+    DeepFilter { weights: Network.load(), left: DeepChannel.new(limit), right: DeepChannel.new(limit),
+                 fft: Fourier.new(960), window: window960(), limit, strength: wet(limit) }
+}
+
+/// Each active channel has 30 ms algorithmic delay, including at a 0 dB limit.
+pub fn DeepFilter.process(mut d: DeepFilter, mut l: [f32], mut r: [f32], stereo: bool, split: bool,
+                          limit: u16) needs { Kernels } {
+    if split {
+        let right = d.right.stream.view_of_mut()
+        right[0] = d.left.stream.view_of()[0]
+    }
+    if limit != d.limit { d.strength = wet(limit); d.limit = limit }
+    d.left.start(d.weights, mut d.scratch, mut d.fft, d.window, l, d.strength, true)
+    d.right.start(d.weights, mut d.scratch, mut d.fft, d.window, r, d.strength, stereo)
+    if d.left.active { encode(d.weights, mut d.left, mut d.right) }
+    else if d.right.active { encode(d.weights, mut d.right, mut d.left) }
+    let mask = d.right.needs_mask()
+    let deep = d.right.needs_df()
+    if d.left.needs_mask() { decode(d.weights, mut d.left, mut d.right, false, mask) }
+    else if mask { decode(d.weights, mut d.right, mut d.left, false, false) }
+    if d.left.needs_df() { decode(d.weights, mut d.left, mut d.right, true, deep) }
+    else if deep { decode(d.weights, mut d.right, mut d.left, true, false) }
+    d.left.finish(d.weights, mut d.scratch, mut d.fft, d.window, mut l)
+    if stereo { d.right.finish(d.weights, mut d.scratch, mut d.fft, d.window, mut r) }
+}

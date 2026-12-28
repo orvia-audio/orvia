@@ -1,0 +1,62 @@
+namespace engine
+
+struct Log { dir: str, entries: Vec<desktop.Entry> }
+
+fn Log.open(dir: str) -> Log needs { std.sys.Fs } {
+    Log { dir: dir.clone(), entries: desktop.entries(dir) }
+}
+
+fn clean(value: str) -> str {
+    let joined = std.text.replace(value,"\r\n"," ")
+    std.text.replace(std.text.replace(joined,"\r"," "),"\n"," ")
+}
+
+fn description(event: desktop.Event) -> str {
+    match event {
+        .Started(v) => "INFO   Engine started: $v"
+        .Stopped => "INFO   Engine stopped"
+        .Streaming(name) => "INFO   Streaming: $name"
+        .Reconnecting => "WARN   Reconnecting microphone"
+        .RouteError(detail) => "ERROR  Audio route unavailable: $detail"
+        .Noise(method) => {
+            let name = method.clone() ?? "off"
+            "INFO   Noise suppression: $name"
+        }
+        .Monitoring(on) => if on { "INFO   Headphone monitor started" } else { "INFO   Headphone monitor stopped" }
+        .MonitorError(detail) => "ERROR  Headphone monitor unavailable: $detail"
+        .Unknown => "INFO   Unrecognized event"
+    }
+}
+
+fn padded(value: i64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+fn timestamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let local = std.time.local(now) ?? std.time.utc(now)
+    let date = std.time.format_civil(local,"%F %T")
+    let sign = if offset < 0 { "-" } else { "+" }
+    let minutes = if offset < 0 { -offset/60 } else { offset/60 }
+    "$date $sign${padded(minutes/60)}:${padded(minutes%60)}"
+}
+
+fn Log.record(mut log: Log, event: desktop.Event) needs { std.sys.Clock, std.sys.Fs } {
+    if log.entries.len() >= 160 {
+        let keep = Vec.with_capacity<desktop.Entry>(160)
+        for i in log.entries.len()-159..log.entries.len() { keep.push(log.entries[i].clone()) }
+        log.entries = move keep
+    }
+    log.entries.push(desktop.Entry { timestamp: timestamp(), event: event.wire() })
+    let _ = desktop.atomic("${log.dir}/engine-log.json",std.json.encode<Vec<desktop.Entry>>(log.entries))
+    let body = ""
+    for e in log.entries {
+        let line = clean(description(e.kind()))
+        body.push("${clean(e.timestamp)}  $line\n")
+    }
+    let _ = desktop.atomic("${log.dir}/engine-log.txt",body)
+}
+
+test "device labels cannot add lines to the readable log" {
+    assert clean(description(.Streaming("Mic\nNew line"))) == "INFO   Streaming: Mic New line"
+    assert clean("a\r\nb\rc\nd") == "a b c d"
+}

@@ -61,6 +61,9 @@ const names = {
   "adjust-preview": ["Auto adjust · Preview", "自動調節 · プレビュー"], "adjust-restoring": ["Auto adjust · Restore mix", "自動調節 · 設定復元"],
   "adjust-ready": ["Auto adjust · Result", "自動調節 · 結果"], "adjust-failed": ["Auto adjust · Error", "自動調節 · エラー"],
   preferences: ["Preferences", "設定"], "preferences-checking": ["Preferences · Checking updates", "設定 · 更新確認中"],
+  "preferences-mismatch": ["Preferences · Version mismatch", "設定 · バージョン不一致"],
+  "preferences-restarting": ["Preferences · Restarting", "設定 · 再起動中"],
+  "preferences-waiting": ["Preferences · Awaiting engine", "設定 · エンジン応答待ち"],
   "preferences-current": ["Preferences · Up to date", "設定 · 更新なし"], "preferences-available": ["Preferences · Update available", "設定 · 更新あり"],
   "preferences-error": ["Preferences · Update error", "設定 · 更新エラー"], log: ["Engine log", "エンジンログ"],
 };

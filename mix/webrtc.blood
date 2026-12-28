@@ -1,0 +1,265 @@
+namespace mix
+
+// The 48 kHz endpoint runs the high preset through the 32 kHz two-band
+// pipeline. Resampling also accounts for the filter's input/output latency.
+const OLA: [f32; 96] = [
+    0.00000000, 0.01636173, 0.03271908, 0.04906767, 0.06540313, 0.08172107, 0.09801714, 0.11428696,
+    0.13052619, 0.14673047, 0.16289547, 0.17901686, 0.19509032, 0.21111155, 0.22707626, 0.24298018,
+    0.25881905, 0.27458862, 0.29028468, 0.30590302, 0.32143947, 0.33688985, 0.35225005, 0.36751594,
+    0.38268343, 0.39774847, 0.41270703, 0.42755509, 0.44228869, 0.45690388, 0.47139674, 0.48576339,
+    0.50000000, 0.51410274, 0.52806785, 0.54189158, 0.55557023, 0.56910015, 0.58247770, 0.59569930,
+    0.60876143, 0.62166057, 0.63439328, 0.64695615, 0.65934582, 0.67155895, 0.68359230, 0.69544264,
+    0.70710678, 0.71858162, 0.72986407, 0.74095113, 0.75183981, 0.76252720, 0.77301045, 0.78328675,
+    0.79335334, 0.80320753, 0.81284668, 0.82226822, 0.83146961, 0.84044840, 0.84920218, 0.85772861,
+    0.86602540, 0.87409034, 0.88192126, 0.88951608, 0.89687274, 0.90398929, 0.91086382, 0.91749450,
+    0.92387953, 0.93001722, 0.93590593, 0.94154407, 0.94693013, 0.95206268, 0.95694034, 0.96156180,
+    0.96592583, 0.97003125, 0.97387698, 0.97746197, 0.98078528, 0.98384601, 0.98664333, 0.98917651,
+    0.99144486, 0.99344778, 0.99518473, 0.99665524, 0.99785892, 0.99879546, 0.99946459, 0.99986614,
+]
+
+const ALL_PASS_1: [f32; 3] = [0.09793091,0.56430054,0.8737335]
+const ALL_PASS_2: [f32; 3] = [0.32551575,0.7486267,0.9614563]
+
+fn all_pass(x: f32, coefficients: [f32], mut state: [f32]) -> f32 {
+    let v = x
+    for i in 0..3 {
+        let y = state[2*i]+coefficients[i]*(v-state[2*i+1])
+        state[2*i] = v
+        state[2*i+1] = y
+        v = y
+    }
+    v
+}
+
+// The fixed conversions require two downsampling and three upsampling phases.
+// Interpolate adjacent rows of the 32-phase Blackman-windowed sinc table.
+fn kernel(phase: u64, tap: u64, scale: f64) -> f32 {
+    let d = tap.to_f64()-phase.to_f64()/32.0
+    let at = f64.PI*(d-16.0)
+    let angle = f64.TAU*d/32.0
+    let window = 0.42 - 0.5*angle.cos() + 0.08*(2.0*angle).cos()
+    let sinc = if at == 0.0 { scale } else { (scale*at).sin()/at }
+    (window*sinc).to_f32()
+}
+
+fn resampling_table() -> [f32; 160] {
+    let table = [0.0f32; 160]
+    for i in 0..32 {
+        table[i] = kernel(16,i,0.6)
+        table[32+i] = kernel(0,i,0.6)
+        table[64+i] = kernel(0,i,0.9)
+        table[96+i] = kernel(21,i,0.9)*(2.0/3.0)+kernel(22,i,0.9)*(1.0/3.0)
+        table[128+i] = kernel(10,i,0.9)*(1.0/3.0)+kernel(11,i,0.9)*(2.0/3.0)
+    }
+    table
+}
+
+fn convert_rate(samples: [f32], mut out: [f32], mut previous: [f32], table: [f32], down: bool) needs { Kernels } {
+    let data = [0.0f32; 513]
+    let history = previous.len()
+    for i in 0..history {
+        data[i] = previous[i]
+        previous[i] = samples[samples.len()-history+i]
+    }
+    for i in 0..samples.len() { data[history+i] = samples[i] }
+    if down && Kernels.decimate(data,table,mut out) != 0 { return }
+    // Four-lane SSE2 and NEON resamplers round the multiply separately.
+    // Keep this order even on systems with native fused instructions.
+    for j in 0..out.len() {
+        let phase = if down { j%2 } else { 2+j%3 }
+        let offset = if down { (3*j+1)/2 } else { 2*j/3 }
+        let sum = std.simd.f32x4.splat(0.0)
+        for group in 0..8 {
+            let k = group*4
+            let x = std.simd.f32x4.load_slice(data,offset+k)
+            let w = std.simd.f32x4.load_slice(table,phase*32+k)
+            sum += x*w
+        }
+        let acc = std.simd.f32x4.to_array(sum)
+        out[j] = (acc[0]+acc[2])+(acc[1]+acc[3])
+    }
+}
+
+// WebRTC's noise-only pipeline enables the 16 kHz high-pass cascade
+// on the low band before both noise analysis and gain estimation.
+@derive(Copy)
+struct BandPassSection {
+    x1: f32 = 0.0
+    x2: f32 = 0.0
+    y1: f32 = 0.0
+    y2: f32 = 0.0
+}
+
+fn BandPassSection.run(mut h: BandPassSection, mut input: [f32], b: f32, c: f32, p: f32, q: f32) {
+    let fused = std.os.host_cpu() is .Aarch64
+    for x in mut input {
+        let y = if fused {
+            b.fma(x, c.fma(h.x1, b.fma(h.x2, p.fma(h.y1, -q*h.y2))))
+        } else { b*x + c*h.x1 + b*h.x2 + p*h.y1 - q*h.y2 }
+        h.x2 = h.x1
+        h.x1 = x
+        h.y2 = h.y1
+        h.y1 = y
+        x = y
+    }
+}
+
+fn ns_window(mut x: [f32]) {
+    for i in 0..96 { x[i] *= OLA[i] }
+    for i in 1..96 { x[256-i] *= OLA[i] }
+}
+
+fn ns_energy(x: [f32]) -> f32 {
+    let total = 0.0f32
+    for s in x { total += s*s }
+    total
+}
+
+fn snr_posterior(signal: f32, noise: f32) -> f32 {
+    if signal > noise { signal/(noise+0.0001)-1.0 } else { 0.0 }
+}
+
+fn snr_prior(old: f32, noise: f32, filter: f32, post: f32) -> f32 {
+    0.98*(old/(noise+0.0001)*filter) + (1.0f32-0.98)*post
+}
+
+@derive(Copy)
+struct WebChannel {
+    high_pass: [BandPassSection; 3] = [BandPassSection {}; 3]
+    analysis: [f32; 12] = [0.0; 12]
+    synthesis: [f32; 12] = [0.0; 12]
+    down: [f32; 33] = [0.0; 33]
+    up: [f32; 32] = [0.0; 32]
+    buffer: [f32; 96] = [0.0; 96]
+    overlap: [f32; 96] = [0.0; 96]
+    delays: [f32; 96] = [0.0; 96]
+    previous: [f32; 129] = [1.0; 129]
+    processed: [f32; 129] = [0.0; 129]
+    initial: [f32; 129] = [0.0; 129]
+    filter: [f32; 129] = [1.0; 129]
+    frame: i64 = -1
+    estimator: NoiseEstimate = NoiseEstimate {}
+    speech: Speech = Speech {}
+}
+
+fn WebChannel.update(mut c: WebChannel, signal: [f32], sum: f32, energy: f32, active: bool) -> f32 {
+    let noise = c.estimator.noise
+    if active {
+        c.frame += 1
+        c.estimator.estimate(c.frame,signal,sum)
+        let post = [0.0f32; 129]
+        let prior = [0.0f32; 129]
+        for i in 0..129 {
+            post[i] = snr_posterior(signal[i],c.estimator.noise[i])
+            prior[i] = snr_prior(c.previous[i],noise[i],c.filter[i],post[i])
+            c.previous[i] = signal[i]
+        }
+        c.speech.observe(c.frame,signal,sum,c.estimator.conservative,energy)
+        c.speech.estimate(prior,post)
+        c.estimator.refine(signal,noise,c.speech.probability)
+    }
+    let mean_filter = 0.0f32
+    let mean_probability = 0.0f32
+    let analyzed_sum = 0.0f32
+    for i in 0..129 {
+        let post = snr_posterior(signal[i],c.estimator.noise[i])
+        let prior = snr_prior(c.processed[i],noise[i],c.filter[i],post)
+        c.processed[i] = signal[i]
+        let gain = (prior/(1.1+prior)).clamp(0.125,1.0)
+        if c.frame < 50 {
+            c.initial[i] += signal[i]
+            let start = (c.initial[i]-1.1*c.estimator.parametric[i])/(c.initial[i]+0.0001)
+            gain = (gain*c.frame.to_f32() + start.clamp(0.125,1.0)*(50.0-c.frame.to_f32()))*0.02
+        }
+        c.filter[i] = gain
+        analyzed_sum += c.previous[i]
+        if i >= 96 && i < 128 {
+            mean_filter += gain
+            mean_probability += c.speech.probability[i]
+        }
+    }
+    mean_filter /= 32.0
+    mean_probability = mean_probability/32.0*(sum/analyzed_sum)
+    let upper = 0.5*(1.0+(2.0*mean_probability-1.0).tanh())
+    let blend = if mean_probability >= 0.5 { 0.25f32 } else { 0.5f32 }
+    (blend*upper+(1.0-blend)*mean_filter).clamp(0.125,1.0)
+}
+
+fn WebChannel.scale(c: WebChannel, before: f32, after: f32) -> f32 {
+    if c.frame <= 200 { return 1.0 }
+    let gain = (after/(before+1.0)).sqrt()
+    let a = 1.0f32
+    let b = 1.0f32
+    if gain > 0.5 {
+        a += 1.3*(gain-0.5)
+        if gain*a > 1.0 { a = 1.0/gain }
+    } else if gain < 0.5 { b -= 0.3*(0.5-gain.max(0.125)) }
+    c.speech.prior*a + (1.0-c.speech.prior)*b
+}
+
+fn WebChannel.process(mut c: WebChannel, fft: WebFourier, table: [f32], mut x: [f32]) needs { Kernels } {
+    let mid = [0.0f32; 320]
+    let bands = [0.0f32; 320]
+    convert_rate(x,mut mid,mut c.down,table,true)
+    for i in 0..160 {
+        let odd = all_pass(mid[i*2+1].clamp(-1.0,1.0)*32768.0,ALL_PASS_1,mut c.analysis[..6])
+        let even = all_pass(mid[i*2].clamp(-1.0,1.0)*32768.0,ALL_PASS_2,mut c.analysis[6..])
+        bands[i] = (odd+even)*0.5
+        bands[160+i] = (odd-even)*0.5
+    }
+    c.high_pass[0].run(mut bands[..160],0.877353942,-1.754683921,1.881687318,0.888058464)
+    c.high_pass[1].run(mut bands[..160],1.0,-1.999810143,1.976035417,0.977970864)
+    c.high_pass[2].run(mut bands[..160],1.0,-1.999669231,1.994265768,0.995486159)
+    let data = [0.0f32; 256]
+    for i in 0..96 { data[i] = c.buffer[i]; c.buffer[i] = bands[64+i] }
+    for i in 0..160 { data[96+i] = bands[i] }
+    let active = ns_energy(data) > 0.0
+    ns_window(mut data)
+    let energy = ns_energy(data)
+    let bins = [Complex {}; 129]
+    fft.forward(data,mut bins)
+    let signal = [0.0f32; 129]
+    let sum = 0.0f32
+    let power = 0.0f32
+    for i in 0..129 {
+        power += bins[i].power()
+        signal[i] = (if i == 0 || i == 128 { bins[i].re.abs() } else { bins[i].power().sqrt() }) + 1.0
+        sum += signal[i]
+    }
+    let upper = c.update(signal,sum,power/129.0,active)
+    for i in 0..129 { bins[i] = bins[i].scaled(c.filter[i]) }
+    fft.inverse(bins,mut data)
+    let gain = c.scale(energy,ns_energy(data))
+    ns_window(mut data)
+    for i in 0..160 {
+        bands[i] = data[i]*gain
+        if i < 96 {
+            bands[i] += c.overlap[i]
+            c.overlap[i] = data[160+i]*gain
+        }
+    }
+    let prev = c.delays
+    for i in 0..96 { c.delays[i] = bands[224+i] }
+    for i in 0..160 {
+        let high = (if i < 96 { prev[i] } else { bands[160+i-96] })*upper
+        let h = high.clamp(-32768.0,32767.0)
+        let l = bands[i].clamp(-32768.0,32767.0)
+        mid[2*i+1] = all_pass(l+h,ALL_PASS_2,mut c.synthesis[..6]).clamp(-32768.0,32767.0)
+        mid[2*i] = all_pass(l-h,ALL_PASS_1,mut c.synthesis[6..]).clamp(-32768.0,32767.0)
+    }
+    convert_rate(mid,mut x,mut c.up,table,false)
+    for v in mut x { v = (v/32768.0).clamp(-1.0,1.0) }
+}
+
+struct WebRtc {
+    fft: WebFourier
+    table: [f32; 160] = resampling_table()
+    left: WebChannel = WebChannel {}
+    right: WebChannel = WebChannel {}
+}
+
+fn WebRtc.process(mut w: WebRtc, mut l: [f32], mut r: [f32], stereo: bool, split: bool) needs { Kernels } {
+    if split { w.right = w.left }
+    w.left.process(w.fft,w.table,mut l)
+    if stereo { w.right.process(w.fft,w.table,mut r) }
+}

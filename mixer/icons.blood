@@ -1,0 +1,127 @@
+namespace orvia
+
+// Scalable outlines on a 24-point grid. The same strokes render on all
+// platforms, including hosts without platform-specific symbol fonts.
+@derive(Copy, Eq)
+enum Glyph {
+    Adjust, Cable, Mic, Settings, Wave, Filter, Split, Headphones, Language,
+    Info, Refresh, Open, Engine, Check, Down, Up, Route, Play, Stop, Cross, Alert
+}
+
+fn point(x: f32,y: f32,k: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x*k,y*k) }
+
+fn stroke(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, k: f32, xy: [f32]) {
+    for i in 1..xy.len()/2 {
+        c.line(point(xy[2*i-2],xy[2*i-1],k),point(xy[2*i],xy[2*i+1],k),st)
+    }
+}
+
+fn ring(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, k: f32, x: f32, y: f32, r: f32) {
+    c.arc(point(x,y,k),r*k,0.0,f32.TAU,st)
+}
+
+fn glyph(mut c: ui.canvas.Ctx, icon: Glyph, color: ui.Color, k: f32) {
+    let st = ui.canvas.StrokeStyle { ink: color, width: 2.0*k }
+    match icon {
+        .Adjust => {
+            for i in 0..3 {
+                let y = (6+i*6).to_f32()
+                let x = if i == 0 { 14.0f32 } else if i == 1 { 8.0f32 } else { 17.0f32 }
+                stroke(mut c,st,k,[4.0,y,x-2.0,y])
+                stroke(mut c,st,k,[x+2.0,y,20.0,y])
+                ring(mut c,st,k,x,y,2.0)
+            }
+        }
+        .Cable => {
+            stroke(mut c,st,k,[3.0,21.0,6.0,18.0,5.0,16.0,5.0,14.0,8.0,11.0,13.0,16.0,10.0,19.0,8.0,19.0,6.0,18.0])
+            stroke(mut c,st,k,[21.0,3.0,18.0,6.0,16.0,5.0,14.0,5.0,11.0,8.0,16.0,13.0,19.0,10.0,19.0,8.0,18.0,6.0])
+            stroke(mut c,st,k,[11.0,12.0,12.0,11.0])
+            stroke(mut c,st,k,[13.0,14.0,14.0,13.0])
+        }
+        .Mic => {
+            c.arc(point(12.0,6.0,k),3.0*k,f32.PI,f32.TAU,st)
+            c.arc(point(12.0,11.0,k),3.0*k,0.0,f32.PI,st)
+            stroke(mut c,st,k,[9.0,6.0,9.0,11.0])
+            stroke(mut c,st,k,[15.0,6.0,15.0,11.0])
+            c.arc(point(12.0,11.0,k),7.0*k,0.0,f32.PI,st)
+            stroke(mut c,st,k,[12.0,18.0,12.0,21.0])
+            stroke(mut c,st,k,[9.0,21.0,15.0,21.0])
+        }
+        .Settings => {
+            ring(mut c,st,k,12.0,12.0,3.0)
+            let prev = point(21.0,12.0,k)
+            for i in 1..=32 {
+                let a = i.to_f32()*f32.PI/16.0
+                let r = if i%4 == 0 || i%4 == 3 { 9.0f32 } else { 7.0f32 }
+                let p = point(12.0+r*a.cos(),12.0+r*a.sin(),k)
+                c.line(prev,p,st)
+                prev = p
+            }
+        }
+        .Wave => {
+            stroke(mut c,st,k,[3.0,12.0,6.0,12.0,8.0,13.0,9.0,19.0,10.0,20.0,11.0,19.0,13.0,5.0,14.0,4.0,15.0,5.0,16.0,11.0,18.0,12.0,21.0,12.0])
+        }
+        .Filter => stroke(mut c,st,k,[4.0,4.0,20.0,4.0,20.0,6.0,14.0,12.0,14.0,19.0,10.0,21.0,10.0,12.0,4.0,6.0,4.0,4.0])
+        .Split => {
+            stroke(mut c,st,k,[3.0,12.0,9.0,12.0,14.0,7.0,21.0,7.0])
+            stroke(mut c,st,k,[9.0,12.0,14.0,17.0,21.0,17.0])
+            stroke(mut c,st,k,[18.0,4.0,21.0,7.0,18.0,10.0])
+            stroke(mut c,st,k,[18.0,14.0,21.0,17.0,18.0,20.0])
+        }
+        .Headphones => {
+            c.arc(point(12.0,12.0,k),8.0*k,f32.PI,f32.TAU,st)
+            stroke(mut c,st,k,[4.0,12.0,4.0,19.0,6.0,21.0,9.0,20.0,9.0,15.0,7.0,14.0,4.0,14.0])
+            stroke(mut c,st,k,[20.0,12.0,20.0,19.0,18.0,21.0,15.0,20.0,15.0,15.0,17.0,14.0,20.0,14.0])
+        }
+        .Language => {
+            stroke(mut c,st,k,[3.0,6.0,12.0,6.0])
+            stroke(mut c,st,k,[7.0,4.0,7.0,6.0])
+            stroke(mut c,st,k,[5.0,9.0,7.0,12.0,11.0,14.0])
+            stroke(mut c,st,k,[10.0,6.0,8.0,11.0,4.0,14.0])
+            stroke(mut c,st,k,[12.0,21.0,16.5,11.0,21.0,21.0])
+            stroke(mut c,st,k,[14.0,18.0,19.0,18.0])
+        }
+        .Info => {
+            ring(mut c,st,k,12.0,12.0,9.0)
+            stroke(mut c,st,k,[11.0,12.0,12.0,12.0,12.0,16.0,13.0,16.0])
+            stroke(mut c,st,k,[12.0,8.0,12.0,8.3])
+        }
+        .Refresh => {
+            c.arc(point(12.0,12.0,k),8.0*k,0.35,2.63,st)
+            c.arc(point(12.0,12.0,k),8.0*k,3.5,5.82,st)
+            stroke(mut c,st,k,[4.0,4.0,4.0,9.0,9.0,9.0])
+            stroke(mut c,st,k,[20.0,20.0,20.0,15.0,15.0,15.0])
+        }
+        .Open => {
+            stroke(mut c,st,k,[11.0,5.0,5.0,5.0,4.0,6.0,4.0,19.0,5.0,20.0,18.0,20.0,19.0,19.0,19.0,13.0])
+            stroke(mut c,st,k,[14.0,4.0,20.0,4.0,20.0,10.0])
+            stroke(mut c,st,k,[20.0,4.0,10.0,14.0])
+        }
+        .Engine => stroke(mut c,st,k,[3.0,12.0,7.0,12.0,10.0,20.0,14.0,4.0,17.0,12.0,21.0,12.0])
+        .Check => stroke(mut c,st,k,[5.0,12.0,10.0,17.0,20.0,7.0])
+        .Down => stroke(mut c,st,k,[6.0,9.0,12.0,15.0,18.0,9.0])
+        .Up => stroke(mut c,st,k,[6.0,15.0,12.0,9.0,18.0,15.0])
+        .Route => {
+            ring(mut c,st,k,5.0,19.0,2.0)
+            ring(mut c,st,k,19.0,5.0,2.0)
+            stroke(mut c,st,k,[10.0,19.0,17.0,19.0,20.0,17.0,20.0,14.0,17.0,12.0,7.0,12.0,4.0,10.0,4.0,7.0,7.0,5.0,14.0,5.0])
+        }
+        .Play => stroke(mut c,st,k,[6.0,4.0,19.0,12.0,6.0,20.0,6.0,4.0])
+        .Stop => stroke(mut c,st,k,[5.0,5.0,19.0,5.0,19.0,19.0,5.0,19.0,5.0,5.0])
+        .Cross => {
+            stroke(mut c,st,k,[6.0,6.0,18.0,18.0])
+            stroke(mut c,st,k,[6.0,18.0,18.0,6.0])
+        }
+        .Alert => {
+            stroke(mut c,st,k,[12.0,3.0,22.0,20.0,2.0,20.0,12.0,3.0])
+            stroke(mut c,st,k,[12.0,9.0,12.0,13.0])
+            stroke(mut c,st,k,[12.0,16.0,12.0,16.4])
+        }
+    }
+}
+
+fn icon(mut v: ui.View<Msg>, which: Glyph, size: f32, ink: u32) {
+    v.canvas("icon",ui.Size { w: size, h: size }) { mut c, _ =>
+        glyph(mut c,which,rgb(ink),size/24.0)
+    }
+}

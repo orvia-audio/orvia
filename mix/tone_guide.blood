@@ -1,0 +1,154 @@
+namespace mix
+
+fn power64(x: [f32]) -> f64 {
+    let total = 0.0f64
+    for sample in x { let v = sample.to_f64(); total += v*v }
+    total/x.len().to_f64()
+}
+
+fn filter_stereo(mut filter: HighPass, mut samples: [f32]) {
+    for i in 0..samples.len()/2 {
+        let (l,r) = filter.frame(samples[i*2],samples[i*2+1],false)
+        samples[i*2] = l
+        samples[i*2+1] = r
+    }
+}
+
+fn part_size(frames: u64, block: u64) -> u64 {
+    2*std.num.min(frames-block*BLOCK,BLOCK)
+}
+
+fn room_power(length: u64, hz: u16) -> f64 needs { Guide } fails { SampleError } {
+    let filter = HighPass.new(hz)
+    let buf = [0.0f32; 960]
+    let sum = 0.0f64
+    for i in 0..(length+BLOCK-1)/BLOCK {
+        let count = part_size(length,i)
+        if !Guide.read(0,i*BLOCK,mut buf[..count]) { fail .Incomplete }
+        if hz != 0 { filter_stereo(mut filter,mut buf[..count]) }
+        for v in buf[..count] {
+            if !v.is_finite() { fail .Incomplete }
+            sum += v.to_f64()*v.to_f64()
+        }
+    }
+    sum/(2*length).to_f64()
+}
+
+fn preserves_speech(dry: [f64], wet: [f64]) -> bool {
+    let count = std.num.min(dry.len(),30)
+    let dry_floor = sum_power(dry[dry.len()-count..])/count.to_f64()
+    let wet_floor = sum_power(wet[wet.len()-count..])/count.to_f64()
+    let strongest = 0.0f64
+    for p in dry { strongest = strongest.max(p) }
+    let threshold = dry_floor.max(strongest*0.025).max(1e-8)
+    let observed = 0u64
+    let preserved = 0u64
+    for i in 0..(dry.len()+9)/10 {
+        let start = i*10
+        let end = std.num.min(start+10,dry.len())
+        let n = (end-start).to_f64()
+        let before = sum_power(dry[start..end])/n-dry_floor
+        if before <= threshold { continue }
+        let after = sum_power(wet[start..end])/n-wet_floor
+        observed += 1
+        if 10.0*(before/after.max(1e-15)).log10() <= 1.0 { preserved += 1 }
+    }
+    preserved > observed*9/10
+}
+
+fn choose_cutoff(room: u64, noise: f64, levels: [f64]) -> (u16, Vec<f64>) needs { Guide } fails { SampleError } {
+    let hz = 0u16
+    let best = 0.0f64
+    let selected = Vec.new<f64>()
+    let cutoffs: [u16; 6] = [50,65,80,100,125,150]
+    let buf = [0.0f32; 960]
+    if noise > 1e-8 {
+        for cutoff in cutoffs {
+            let background = room_power(room,cutoff)?
+            let reduction = 10.0*(noise/background.max(1e-15)).log10()
+            if reduction < 3.0 || reduction <= best+0.5 { continue }
+            let filter = HighPass.new(cutoff)
+            let processed = Vec.with_capacity<f64>(levels.len())
+            for i in 0..levels.len() {
+                if !Guide.read(1,i*BLOCK,mut buf) { fail .Incomplete }
+                filter_stereo(mut filter,mut buf)
+                processed.push(power64(buf))
+            }
+            if preserves_speech(levels,processed.view_of()) {
+                selected = move processed
+                best = reduction
+                hz = cutoff
+                if reduction >= 6.0 { break }
+            }
+        }
+    }
+    (hz,move selected)
+}
+
+/// Evaluate the actual dynamics, including attack, release and the partial last block.
+pub fn recommend_tone(room: u64, voice: u64) -> Tone needs { Guide } fails { SampleError } {
+    if room < BLOCK*50 || voice < BLOCK*20 { fail .Incomplete }
+    let noise = room_power(room,0)?
+    let blocks = (voice+BLOCK-1)/BLOCK
+    let buf = [0.0f32; 960]
+    let levels = Vec.with_capacity<f64>(blocks)
+    let clipped = 0u64
+    let strongest = 0.0f64
+    for i in 0..blocks {
+        let count = part_size(voice,i)
+        if !Guide.read(1,i*BLOCK,mut buf[..count]) { fail .Incomplete }
+        clipped += check_samples(buf[..count])?
+        if count == 960 {
+            let power = power64(buf)
+            strongest = strongest.max(power)
+            levels.push(power)
+        }
+    }
+    if clipped > BLOCK { fail .Clipped }
+    let tail = levels.len()-std.num.min(levels.len(),30)
+    let quiet = percentile(levels.slice(tail,levels.len()),1,4)
+    let floor = (quiet*2.0).max(strongest*0.001).max(1e-8)
+    let active = active_blocks(levels.view_of(),floor)
+    if active < 15 { fail .UnclearSpeech }
+    let (hz,filtered) = choose_cutoff(room,noise,levels.view_of())?
+    let speech = Vec.with_capacity<f64>(active)
+    for i in 0..levels.len() {
+        if levels[i] > floor {
+            speech.push(if hz == 0 { levels[i] } else { filtered[i] })
+        }
+    }
+    speech.sort_unstable()
+    let median = speech[active/2]
+    let gain = (0.1/median.sqrt().max(1e-6)).clamp(0.01,2.0)
+    let limit = (median*gain*gain*10.0f64.pow(0.8)).max(0.0625)
+    let tone = Tone { low_cut_hz: hz, gain_percent: (gain*100.0).round().to_u16() }
+    for ratio in 1..=4 {
+        tone.compressor_ratio = ratio.to_u16()
+        let preview = Dynamics.new(tone)
+        let too_loud = 0u64
+        let acceptable = true
+        for i in 0..blocks {
+            let count = part_size(voice,i)
+            if !Guide.read(1,i*BLOCK,mut buf[..count]) { fail .Incomplete }
+            if preview.process(mut buf[..count],false,true) > 0.89 {
+                acceptable = false
+                break
+            }
+            if ratio < 4 && i < levels.len() && levels[i] > floor && power64(buf[..count]) > limit {
+                too_loud += 1
+                if too_loud > active-(active*9/10+1) { acceptable = false; break }
+            }
+        }
+        if acceptable { return tone }
+    }
+    let filter = HighPass.new(hz)
+    let loudest = 0.0f32
+    for i in 0..blocks {
+        let count = part_size(voice,i)
+        if !Guide.read(1,i*BLOCK,mut buf[..count]) { fail .Incomplete }
+        if hz != 0 { filter_stereo(mut filter,mut buf[..count]) }
+        loudest = loudest.max(peak(buf[..count]))
+    }
+    tone.gain_percent = std.num.min(tone.gain_percent,(89.0/loudest.max(0.01)).floor().to_u16())
+    tone
+}

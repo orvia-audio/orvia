@@ -1,0 +1,84 @@
+namespace measure
+
+@derive(Copy)
+enum Limit { Default, Dry, Limited, Ramp }
+
+// Little-endian stereo f32 at 48 kHz. I/O, allocation and input generation
+// stay outside the timed region so a reference executable can use the same PCM.
+fn render(args: Vec<str>) -> u8 needs { mix.Kernels, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if args.len() == 1 { return cost(args[0])? }
+    if args.len() < 3 || args.len() > 4 || (args.len() == 4 && args[3] != "unmetered") {
+        std.sys.Stdio.eprintln("usage: measure workload | measure input.f32 output.f32 case [unmetered]")
+        return 2
+    }
+    let name = args[2]
+    let observe = args.len() == 3
+    let parts = std.text.split(name,"-")
+    let method: mix.Method = match parts[0] {
+        "off" => .Off
+        "dfn" => .DeepFilterNet3
+        "rnnoise" => .RnNoise
+        "webrtc" => .WebRtc
+        _ => { std.sys.Stdio.eprintln("Unknown filter"); return 2 }
+    }
+    let average = false
+    let tone = false
+    let option = Limit.Default
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if part == "average" && !average { average = true }
+        else if part == "tone" && !tone { tone = true }
+        else if method is .DeepFilterNet3 && option is .Default && (part == "dry" || part == "limit" || part == "ramp") {
+            option = if part == "dry" { .Dry } else if part == "limit" { .Limited } else { .Ramp }
+        } else { std.sys.Stdio.eprintln("Invalid option in $name"); return 2 }
+    }
+    let controls = mix.Controls {
+        method, average
+        limit_db: if option is .Dry { 0 } else if option is .Limited { 12 } else { 100 }
+        tone: if tone { mix.Tone { gain_percent: 165, low_cut_hz: 90, compressor_ratio: 3 } }
+              else { mix.Tone {} }
+    }
+    let source = std.sys.Fs.read(args[0])?
+    if source.len() == 0 || source.len() % 3840 != 0 {
+        std.sys.Stdio.eprintln("Expected complete 10 ms stereo blocks")
+        return 2
+    }
+    let count = source.len()/3840
+    let processed = Vec.with_capacity<u8>(source.len())
+    let levels = Vec.with_capacity<u8>(count*20)
+    let elapsed = Vec.with_capacity<u64>(count)
+    let p = mix.Processor.new(controls)
+    let block = [0.0f32; 960]
+    for i in 0..count {
+        for j in 0..960 { block[j] = f32.from_bits(std.bytes.load_u32_le(source,i*3840+j*4)) }
+        if option is .Ramp && i%100 == 0 {
+            if i%200 == 0 {
+                p.adjust(mix.Tone { gain_percent: 175, low_cut_hz: 130, compressor_ratio: 4 }, 12)
+            } else { p.adjust(mix.Tone { gain_percent: 80 },100) }
+        }
+        let start = std.perf.now_ns()
+        let m = p.process(mut block, observe)
+        let duration = std.perf.now_ns()-start
+        if i >= 100 { elapsed.push(duration) }
+        for sample in block { processed.push_u32_le(sample.to_bits()) }
+        if observe {
+            levels.push_u32_le(m.output.to_bits())
+            levels.push_u32_le(m.before.peak.to_bits())
+            levels.push_u32_le(m.after.peak.to_bits())
+            levels.push_u32_le(m.before.power.to_bits())
+            levels.push_u32_le(m.after.power.to_bits())
+        }
+    }
+    std.sys.Fs.write(args[1], processed)?
+    if observe { std.sys.Fs.write("${args[1]}.meters", levels)? }
+    report(mut elapsed)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { mix.Kernels, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        try { render(std.os.args())? } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Audio file error: $kind"); 1 }
+        }
+    }
+}

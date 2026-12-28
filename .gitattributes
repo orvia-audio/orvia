@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.inf text eol=crlf
 *.inx text eol=crlf
+*.bin binary
+*.rnn binary

@@ -1,0 +1,138 @@
+namespace mix
+
+shareable extern service Kernels {
+    fn phases(step: f32, mut out: [f32]) = "orvia_phases"
+    fn gates(a: [f32], b: [f32], mut hidden: [f32]) -> u32 = "orvia_gates"
+    fn activate(mut x: [f32]) -> u32 = "orvia_activate"
+    fn decimate(data: [f32], taps: [f32], mut out: [f32]) -> u32 = "orvia_decimate"
+    fn read(offset: u64, mut out: [f32]) = "orvia_weights"
+    fn project(mat: Matrix, input: [f32], mut output: [f32], rows: u32, stride: u32, relu: u32) = "orvia_project"
+    fn project8(offset: u64, stride: u64, bias: u64, x: [f32], mut y: [f32]) = "orvia_project8"
+}
+
+@repr(C) @derive(Copy)
+pub struct Matrix {
+    offset: u32
+    inputs: u32
+    outputs: u32
+    groups: u32
+    bias: u32 = 0
+    half: u32
+}
+
+struct Reader { position: u64 = 0, decoder: bool = false }
+
+// Every tensor is 64 byte aligned. The decoder stores only the large
+// matrices as binary16, retaining FP32 taps, activations and biases.
+fn Reader.reserve(mut r: Reader, bytes: u64) -> u64 {
+    let start = r.position
+    r.position += (bytes+63)/64*64
+    start
+}
+
+fn Reader.floats(mut r: Reader, count: u64) -> Vec<f32> needs { Kernels } {
+    let a = Vec.filled(count, 0.0f32)
+    Kernels.read(r.reserve(4*count), mut a.slice_mut(0,count))
+    a
+}
+
+fn Reader.matrix(mut r: Reader, groups: u32, k: u32, n: u32) -> Matrix {
+    let padded = ((n+15)/16)*16
+    let bytes = (groups*k*padded).to_u64() * (if r.decoder { 2u64 } else { 4u64 })
+    Matrix {
+        offset: r.reserve(bytes).to_u32(), inputs: k, outputs: padded, groups
+        half: if r.decoder { 1 } else { 0 }
+    }
+}
+
+fn Matrix.run(m: Matrix, x: [f32], mut y: [f32], rows: u32, stride: u32, relu: bool) needs { Kernels } {
+    Kernels.project(m, x, mut y, rows, stride, if relu { 1 } else { 0 })
+}
+
+fn Matrix.grouped(m: Matrix, x: [f32], mut y: [f32]) needs { Kernels } {
+    m.run(x, mut y, 1, m.outputs, true)
+}
+
+struct Gru { inputs: Matrix, recurrent: Matrix }
+struct Conv { taps: Vec<f32>, matrix: Matrix }
+struct Path { scale: Vec<f32>, bias: Vec<f32> }
+struct Up { path: Path, conv: Conv }
+
+fn Reader.gru(mut r: Reader) -> Gru {
+    let inputs = r.matrix(1,256,768)
+    let recurrent = r.matrix(1,256,768)
+    inputs.bias = r.reserve(768*4).to_u32()
+    recurrent.bias = r.reserve(768*4).to_u32()
+    Gru { inputs, recurrent }
+}
+
+fn Reader.conv(mut r: Reader, width: u64) -> Conv needs { Kernels } {
+    let taps = r.floats(width*64)
+    let matrix = r.matrix(1,64,64)
+    matrix.bias = r.reserve(64*4).to_u32()
+    Conv { taps, matrix }
+}
+
+fn Reader.path(mut r: Reader) -> Path needs { Kernels } {
+    let scale = r.floats(64)
+    let bias = r.floats(64)
+    Path { scale, bias }
+}
+
+fn Reader.up(mut r: Reader) -> Up needs { Kernels } {
+    let path = r.path()
+    let conv = r.conv(3)
+    Up { path, conv }
+}
+
+/// Shared read-only parameter views for the 48 kHz DeepFilterNet3 network.
+struct Network {
+    first: Vec<f32>, bias: Vec<f32>
+    down1: Conv, down2: Conv, down3: Conv, df0: Conv, df1: Conv
+    embed: Matrix, enc_in: Matrix, encoder: Gru, enc_out: Matrix
+    snr: Vec<f32>, snr_bias: f32
+    erb_in: Matrix, erb1: Gru, erb2: Gru, erb_out: Matrix
+    up3: Up, up2: Up, up1: Up, path: Path, output: Vec<f32>, output_bias: f32
+    df_in: Matrix, df_gru1: Gru, df_gru2: Gru, skip: Matrix
+    taps: Vec<Matrix>, df_bias: Vec<f32>, df_out: Matrix
+}
+
+fn Network.load() -> Network needs { Kernels } {
+    let r = Reader {}
+    let first = r.floats(9*64)
+    let bias = r.floats(64)
+    let down1 = r.conv(3)
+    let down2 = r.conv(3)
+    let down3 = r.conv(3)
+    let df0 = r.conv(9)
+    let df1 = r.conv(3)
+    let embed = r.matrix(32,96,16)
+    let enc_in = r.matrix(16,32,16)
+    let encoder = r.gru()
+    let enc_out = r.matrix(16,16,32)
+    let snr = r.floats(512)
+    let snr_bias = r.floats(1)[0]
+    r.decoder = true
+    let erb_in = r.matrix(16,32,16)
+    let erb1 = r.gru()
+    let erb2 = r.gru()
+    let erb_out = r.matrix(16,16,32)
+    let up3 = r.up()
+    let up2 = r.up()
+    let up1 = r.up()
+    let path = r.path()
+    let output = r.floats(3*64)
+    let output_bias = r.floats(1)[0]
+    let df_in = r.matrix(8,64,32)
+    let df_gru1 = r.gru()
+    let df_gru2 = r.gru()
+    let skip = r.matrix(16,32,16)
+    let taps = Vec.with_capacity<Matrix>(5)
+    for _i in 0..5 { taps.push(r.matrix(1,64,10)) }
+    let df_bias = r.floats(10)
+    let df_out = r.matrix(16,16,60)
+    assert r.position == 5260224
+    Network { first, bias, down1, down2, down3, df0, df1, embed, enc_in, encoder, enc_out,
+              snr, snr_bias, erb_in, erb1, erb2, erb_out, up3, up2, up1, path, output,
+              output_bias, df_in, df_gru1, df_gru2, skip, taps, df_bias, df_out }
+}

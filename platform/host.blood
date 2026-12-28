@@ -1,0 +1,55 @@
+namespace desktop
+
+// OS operations that must be done by the owner of the native window.
+pub extern service Shell {
+    fn japanese() -> u32 = "orvia_host_japanese"
+    fn visible(raise: u32) -> u32 = "orvia_host_visible"
+    fn launch(engine: u32) -> u32 = "orvia_host_launch"
+    fn reap() = "orvia_host_reap"
+    fn open(path: [u8]) -> u32 = "orvia_host_open"
+    fn legacy_engine() -> u32 = "orvia_host_legacy_engine"
+}
+
+pub const RELEASES: str = "https://github.com/orvia-audio/orvia/releases/latest"
+
+pub fn running(dir: str) -> bool needs { std.sys.Fs } {
+    let lock = try { std.sys.Fs.open("$dir/engine.lock",.ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?; false } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true
+        std.sys.IoError { kind: .Other { code: 33 }, .. } => true
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Parse the existing application's Unix lock contents as well as engine.pid.
+// Never use arbitrary file contents to build a control-file name.
+fn process_id(bytes: [u8]) -> u32 {
+    if bytes.len() > 12 { return 0 }
+    let value = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 10 && i+1 == bytes.len() { break }
+        if b < 48 || b > 57 { return 0 }
+        value = value*10+(b-48).to_u64()
+        if value > 4294967295 { return 0 }
+    }
+    value.to_u32()
+}
+
+pub fn request_stop(dir: str) -> u32 needs { Shell, std.sys.Fs } {
+    let pid = if std.os.windows() { process_id(read("$dir/engine.pid")) }
+        else { process_id(read("$dir/engine.lock")) }
+    if pid == 0 && std.os.windows() { pid = Shell.legacy_engine() }
+    if pid == 0 || !atomic("$dir/stop-engine-$pid","1") { return 0 }
+    pid
+}
+
+test "engine restart accepts only a numeric process id" {
+    assert process_id("8176\n") == 8176
+    assert process_id("4294967296") == 0
+    assert process_id("1730/../file") == 0
+    assert process_id("") == 0
+}

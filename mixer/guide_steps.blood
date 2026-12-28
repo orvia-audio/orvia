@@ -1,0 +1,104 @@
+namespace orvia
+
+// The receiver is authoritative for the preview. The physical microphone is
+// used only for the end-of-speech cue while the virtual endpoint is recorded.
+fn Panel.listen_preview(mut s: Panel, now: u64) needs { desktop.Audio, Storage, std.sys.Fs } {
+    if !s.receiver.collect() || !s.capture.collect() { s.failed(s.stalled()); return }
+    if !s.capture.reader.done { return }
+    if s.guide.ending == 0 { s.guide.ending = now }
+    if now < s.guide.ending+350000000 { return }
+    s.capture.discard()
+    let .Some(clip) = s.receiver.finish(s.test_dir()) else { s.failed(s.stalled()); return }
+    s.take = clip
+    s.restore()
+    s.guide.stage = .Restoring
+    s.guide.since = now
+}
+
+fn Panel.guide_step(mut s: Panel, now: u64) needs { desktop.Audio, Storage, std.sys.Fs, std.sys.Clock } {
+    if s.guide.stage is .Intro | .Failed { return }
+    if !s.guide.valid(s.prefs) { s.failed(s.changed()); return }
+    if s.guide.trial is .Some(issued) {
+        if !s.refresh_trial(now) { s.failed(s.changed()); return }
+        let acknowledged = s.status is .Some(st) && st.audition == Option.Some(issued)
+        if !acknowledged {
+            let timeout = if s.guide.kind is .Tone { 5000000000u64 } else { 4000000000u64 }
+            if s.guide.stage is .Opening && now < s.guide.since+timeout { return }
+            s.failed(s.t("The engine could not confirm the recording route.","音声エンジンが録音経路を確認できませんでした。"))
+            return
+        }
+    }
+    match s.guide.stage {
+        .Opening => {
+            if s.guide.kind is .Tone {
+                s.guide.stage = .Room
+                s.guide.since = now
+                if !s.start_input(.Room,false) { s.failed(s.stalled()) }
+            } else {
+                let source = try desktop.find(s.devices.view_of(),.Receiver,s.source)
+                if !(source is .Ok(device) && s.receiver.start(s.test_dir(),device,.Preview)) ||
+                   !s.start_input(.Detect,true) { s.failed(s.stalled()); return }
+                s.guide.stage = .Preview
+            }
+        }
+        .Room => {
+            if !s.capture.collect() { s.failed(s.stalled()); return }
+            if s.guide.kind is .Tone {
+                if now > s.guide.since+90000000000 ||
+                   (now-s.guide.since).to_f32()*1e-9 > s.capture.duration()+4.0 {
+                    s.failed(s.t("Room recording timed out. Try again.","環境音を録り直してください。"))
+                }
+            } else if s.capture.duration() >= 1.5 {
+                let .Some(room) = s.capture.finish(s.test_dir()) else { s.failed(s.stalled()); return }
+                s.guide.clips[0] = room
+                s.guide.stage = .Pause
+                s.guide.since = now
+            } else if now > s.guide.since+5000000000 { s.failed(s.stalled()) }
+        }
+        .Pause => {
+            if now < s.guide.since+200000000 { return }
+            if !s.start_input(.Voice,true) { s.failed(s.stalled()); return }
+            s.guide.stage = .Read
+        }
+        .Read => {
+            if !s.capture.collect() { s.failed(s.stalled()); return }
+            if !s.capture.reader.done { return }
+            let .Some(voice) = s.capture.finish(s.test_dir()) else { s.failed(s.stalled()); return }
+            s.guide.clips[s.guide.phrase] = voice
+            if s.guide.kind is .Suppression && s.guide.phrase == 1 {
+                s.guide.phrase = 2
+                s.guide.stage = .Pause
+                s.guide.since = now
+            } else {
+                s.restore()
+                s.guide.stage = .Analyzing
+            }
+        }
+        .Preview => s.listen_preview(now)
+        .Restoring => {
+            if s.status is .Some(report) && report.audition != Option.Some(s.guide.restoring) {
+                s.guide.stage = .Ready
+                s.play_choice(true)
+            } else if now > s.guide.since+4000000000 {
+                s.failed(s.t("The engine did not confirm the end of the audition.","試聴の終了をエンジンに確認できませんでした。"))
+            }
+        }
+        .Ready => {
+            if !s.player.pump(now) {
+                s.player.stop()
+                s.error = s.t("Check the playback device.","再生先を確認してください。")
+            }
+        }
+        _ => ()
+    }
+}
+
+fn Panel.tick_guide(mut s: Panel, now: u64) -> bool needs { desktop.Audio, Storage, std.sys.Fs, std.sys.Clock } {
+    let stage = s.guide.stage
+    let cue = s.capture.reader.ready()
+    let room = s.capture.duration() >= 0.5
+    let playing = s.player.active()
+    s.guide_step(now)
+    stage != s.guide.stage || cue != s.capture.reader.ready() ||
+        room != (s.capture.duration() >= 0.5) || playing != s.player.active()
+}

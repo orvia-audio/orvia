@@ -1,0 +1,97 @@
+namespace orvia
+
+// Playback borrows the clips owned by the panel. A tone comparison uses the
+// same room and reading for A and B, with a quarter-second gap in between.
+struct Player {
+    stream: u64 = 0
+    started: u64 = 0
+    drained: u64 = 0
+    position: u64 = 0
+    frames: u64 = 0
+    room: Clip = Clip {}
+    voice: Clip = Clip {}
+    tone: mix.Dynamics = mix.Dynamics.new(mix.Tone {})
+    pair: bool = false
+    recommended: bool = false
+}
+
+fn Player.stop(mut p: Player) needs { desktop.Audio } {
+    desktop.Audio.close(p.stream)
+    p = Player {}
+}
+
+fn Player.active(p: Player) -> bool { p.stream != 0 }
+
+fn Player.start(mut p: Player, device: desktop.Device, voice: Clip, room: Clip, tone: mix.Tone, recommended: bool) -> bool
+        needs { desktop.Audio } {
+    p.stop()
+    if voice.frames == 0 { return false }
+    let stream = device.open(false,0)
+    if stream == 0 { return false }
+    let pair = room.frames > 0
+    let frames = if pair { room.frames+12000+voice.frames }
+        else { (voice.frames*mix.RATE+voice.rate-1)/voice.rate }
+    p = Player { stream, started: std.perf.now_ns(), frames, room, voice, pair, recommended, tone: mix.Dynamics.new(tone) }
+    true
+}
+
+fn Player.tone_block(mut p: Player, mut out: [f32]) -> bool needs { Storage } {
+    let at = p.position
+    let end = at+out.len()/2
+    let split = p.room.frames+12000
+    if at < p.room.frames {
+        let n = std.num.min(p.room.frames-at,out.len()/2)
+        if !p.room.read(at,mut out[..2*n]) { return false }
+    }
+    if at < split && end > p.room.frames {
+        let start = std.num.max(at,p.room.frames)-at
+        for i in start..(std.num.min(split,end)-at) { out[2*i] = 0.0; out[2*i+1] = 0.0 }
+    }
+    if end > split {
+        let first = std.num.max(at,split)
+        if !p.voice.read(first-split,mut out[2*(first-at)..]) { return false }
+    }
+    let _ = p.tone.process(mut out,false,false)
+    true
+}
+
+fn resample(clip: Clip, pos: u64, mut out: [f32]) -> bool needs { Storage } {
+    if clip.rate == mix.RATE { return clip.read(pos,mut out) }
+    let start = pos*clip.rate/mix.RATE
+    let end = std.num.min(clip.frames,(pos+out.len()/2)*clip.rate/mix.RATE+2)
+    if start >= end || end-start > 482 { return false }
+    let source = [0.0f32; 964]
+    if !clip.read(start,mut source[..2*(end-start)]) { return false }
+    for i in 0..out.len()/2 {
+        let cursor = (pos+i)*clip.rate
+        let a = cursor/mix.RATE-start
+        let b = std.num.min(end-start-1,a+1)
+        let k = (cursor%mix.RATE).to_f32()/mix.RATE.to_f32()
+        for ch in 0..2 { out[2*i+ch] = source[2*a+ch]+k*(source[2*b+ch]-source[2*a+ch]) }
+    }
+    true
+}
+
+fn Player.pump(mut p: Player, now: u64) -> bool needs { desktop.Audio, Storage } {
+    if !p.active() { return true }
+    if now > p.started+p.frames*1000000000/mix.RATE+4000000000 ||
+       desktop.Audio.counter(p.stream,desktop.HEALTHY) == 0 { return false }
+    let block = [0.0f32; 960]
+    while p.position < p.frames && desktop.Audio.counter(p.stream,desktop.BUFFERED) < 14400 {
+        let n = std.num.min(mix.BLOCK,p.frames-p.position)
+        if p.pair {
+            if !p.tone_block(mut block[..2*n]) { return false }
+        } else if !resample(p.voice,p.position,mut block[..2*n]) { return false }
+        for i in 0..2*n {
+            if !block[i].is_finite() { return false }
+            block[i] = block[i].clamp(-1.0,1.0)
+        }
+        if desktop.Audio.push(p.stream,block[..2*n]) != n { return false }
+        p.position += n
+    }
+    if p.position == p.frames && desktop.Audio.counter(p.stream,desktop.BUFFERED) == 0 {
+        if p.drained == 0 { p.drained = now }
+        if now >= p.drained+150000000 { p.stop() }
+    }
+    true
+}

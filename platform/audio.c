@@ -213,9 +213,16 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
     const size_t period = w>r ? s->initial_frames : 0;
     const size_t reserve = period>2*BLOCK ? period+BLOCK : 3*BLOCK;
     const size_t margin = 2*FRAMES_PER_MS;
-    const size_t goal = n+reserve+margin < s->capacity-margin ?
-                        n+reserve+margin : s->capacity-margin;
-    const size_t span_ms = (goal+2*BLOCK < s->capacity ? goal+2*BLOCK : s->capacity)/FRAMES_PER_MS;
+    size_t goal = n+reserve+margin;
+    // The worker holds up to BLOCK-1 frames until a new input completes
+    // the block. Protect short writes on routes already over 100 ms.
+    // Direct monitoring has no block boundary.
+    if (period && n<=2*BLOCK && goal>STALL_MS*FRAMES_PER_MS && s->partial_block) goal+=BLOCK;
+    if (goal>s->capacity-margin) goal=s->capacity-margin;
+    // Give an active long-period route the same three blocks of scheduling
+    // slack as normal playback. This deadline does not change the fill goal.
+    const size_t span = goal+3*BLOCK;
+    const size_t span_ms = (span < s->capacity ? span : s->capacity)/FRAMES_PER_MS;
     size_t age_ms = STALL_MS;
     if (span_ms>STALL_MS && now<=previous+STALL_MS && w>r &&
         now<=s->times[(w-1)%s->capacity]+STALL_MS) age_ms=span_ms;
@@ -254,7 +261,16 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
             const uint64_t ahead = w-r+(now>latest ? now-latest : 0)*FRAMES_PER_MS;
             drift = ((double)ahead-goal)/(800.0*4*BLOCK);
         }
-        double step = 1.0+fmax(-0.003,fmin(0.003,drift));
+        const double limit = 0.003;
+        double step = 1.0+fmax(-limit,fmin(limit,drift));
+        // If a late input leaves the block a few frames short, finish it
+        // within the same clock correction limit. Keep the right neighbor
+        // for interpolation. Larger shortages still count as missing audio.
+        const size_t pending = n-done;
+        if (pending && w-r>1 && s->phase+step*pending > (double)(w-r-1)) {
+            const double fit = ((double)(w-r-1)-s->phase)/pending;
+            if (fit>=1.0-limit) step=fit;
+        }
         while (done<n && r+1<w) {
             Frame a=s->pcm[r%s->capacity], b=s->pcm[(r+1)%s->capacity];
             float f = (float)s->phase;
@@ -342,7 +358,10 @@ uint64_t orvia_audio_forward(uint64_t input, uint64_t output, const void *buf, s
     if (!source || !source->input || !source->initial_frames || !dest || dest->input || !dest->live) return 0;
     // The producer publishes this once, with the first release of written.
     // Include the tail that did not yet make a complete processor block.
-    if (!dest->initial_frames) dest->initial_frames=source->initial_frames;
+    if (!dest->initial_frames) {
+        dest->initial_frames=source->initial_frames;
+        dest->partial_block=source->initial_frames%BLOCK != 0;
+    }
     return orvia_audio_push(output,buf,len);
 }
 

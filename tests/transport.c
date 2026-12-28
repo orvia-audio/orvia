@@ -181,7 +181,8 @@ static void live_route(void) {
 // Advance a virtual clock to the next capture or playback callback.
 // The first output may have a silent prefix. Once started, every sample
 // must arrive, even when the two devices have different periods.
-static void run_periods(size_t a, size_t b, size_t phase, int monitor, int drift) {
+static void run_periods(size_t a, size_t b, size_t phase, int monitor, int drift,
+                        size_t capture_lag_ms, size_t playback_lag_ms) {
     Frame signal[4096], rendered[4096], block[BLOCK];
     for (size_t i=0; i<4096; ++i) signal[i]=(Frame){.25f,-.5f};
     simulated_ms=1000;
@@ -192,8 +193,13 @@ static void run_periods(size_t a, size_t b, size_t phase, int monitor, int drift
     const size_t end=(drift ? 120 : 3)*48000;
     int audible=0;
     while (capture<=end || playback<=end) {
-        if (capture<=playback) {
-            simulated_ms=1000+capture/48;
+        // Delay just the first callback at or after one second. The device
+        // clock keeps advancing, so the following callback is on schedule.
+        size_t input=capture, output=playback;
+        if (capture>=48000 && capture<48000+a) input+=capture_lag_ms*48;
+        if (playback>=48000 && playback<48000+b) output+=playback_lag_ms*48;
+        if (input<=output) {
+            simulated_ms=1000+input/48;
             audio_capture(in,signal,a,2);
             while (!monitor && orvia_audio_counter(mic,3)>=BLOCK) {
                 assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
@@ -201,7 +207,7 @@ static void run_periods(size_t a, size_t b, size_t phase, int monitor, int drift
             }
             capture+=a;
         } else {
-            simulated_ms=1000+playback/48;
+            simulated_ms=1000+output/48;
             audio_playback(out,rendered,b,2);
             size_t i=0;
             if (!audible) {
@@ -231,18 +237,23 @@ static void device_periods(void) {
     simulated_ms=1000;
     for (; simulated_ms<1020; ++simulated_ms) assert(audio_ticks()==simulated_ms);
     simulated_ms=0;
-    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048, 3072, 3840, 4096};
+    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048, 2880, 3072, 3840, 4096};
     for (size_t i=0; i<sizeof(periods)/sizeof(periods[0]); ++i)
         for (size_t j=0; j<sizeof(periods)/sizeof(periods[0]); ++j)
             for (int monitor=0; monitor<2; ++monitor) {
-                run_periods(periods[i],periods[j],0,monitor,0);
-                run_periods(periods[i],periods[j],periods[j]/2,monitor,0);
+                run_periods(periods[i],periods[j],0,monitor,0,0,0);
+                run_periods(periods[i],periods[j],periods[j]/2,monitor,0,0,0);
             }
     for (int drift=-1; drift<=1; drift+=2) {
-        run_periods(2048,512,170,0,drift);
-        run_periods(512,4096,1365,0,drift);
-        run_periods(4096,3968,1322,1,drift);
+        run_periods(2048,512,170,0,drift,0,0);
+        run_periods(512,4096,1365,0,drift,0,0);
+        run_periods(4096,3968,1322,1,drift,0,0);
     }
+    run_periods(4096,4096,204,0,0,5,0);
+    run_periods(4096,384,192,0,0,5,0);
+    run_periods(4096,480,420,0,0,5,0);
+    run_periods(3840,3840,576,0,0,20,0);
+    run_periods(1920,1920,384,0,0,0,25);
 }
 
 static void resume_large_period(void) {
@@ -269,6 +280,35 @@ static void resume_large_period(void) {
     orvia_audio_close((uint64_t)in);
     orvia_audio_close(h);
     simulated_ms=0;
+}
+
+static void interpolation_limit(void) {
+    // A shortage of nine frames in 4,096 is within 0.3% even with a
+    // fractional cursor and the extra neighbor. Thirteen is outside it.
+    enum { n=4096 };
+    Frame ramp[n], rendered[n];
+    for (size_t i=0; i<n; ++i) ramp[i]=sample(i);
+    for (size_t shortage=9; shortage<=13; shortage+=4) {
+        simulated_ms=1000;
+        Stream *out=open_stream(0,1,NULL);
+        out->playing=1;
+        out->phase=0.5;
+        assert(enqueue(out,ramp,n-shortage,2,simulated_ms)==n-shortage);
+        audio_playback(out,rendered,n,2);
+        if (shortage==9) {
+            const double step=(n-shortage-1.5)/n;
+            assert(!atomic_load(&out->missing) && !atomic_load(&out->dropped));
+            for (size_t i=0; i<n; ++i) {
+                assert(fabs(rendered[i].left-(0.5+i*step))<0.001);
+                assert(rendered[i].right == -rendered[i].left);
+            }
+        } else {
+            assert(atomic_load(&out->missing)>0 && !out->playing);
+            assert(!rendered[n-1].left && !rendered[n-1].right);
+        }
+        orvia_audio_close((uint64_t)out);
+        simulated_ms=0;
+    }
 }
 
 static void stalled_large_period(int stalled_input) {
@@ -388,6 +428,7 @@ int main(void) {
     live_route();
     device_periods();
     resume_large_period();
+    interpolation_limit();
     stalled_large_period(0);
     stalled_large_period(1);
     replay();

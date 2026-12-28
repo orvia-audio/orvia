@@ -264,7 +264,9 @@ uint64_t orvia_audio_pull(uint64_t ptr, void *buf, size_t len, uint32_t wait) {
     uint64_t r = atomic_load_explicit(&s->read,memory_order_relaxed);
     uint64_t w = atomic_load_explicit(&s->written,memory_order_acquire);
     if (wait && w-r<n) {
-        atomic_store_explicit(&s->waiting,true,memory_order_release);
+        // Pair with the producer's exchange. If a producer just missed us,
+        // acquire its publication before deciding whether to sleep.
+        atomic_exchange_explicit(&s->waiting,true,memory_order_acq_rel);
         if (atomic_load_explicit(&s->written,memory_order_acquire)-r<n) wait_for(s->wake);
         atomic_store_explicit(&s->waiting,false,memory_order_release);
         w = atomic_load_explicit(&s->written,memory_order_acquire);

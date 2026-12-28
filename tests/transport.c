@@ -175,9 +175,12 @@ static void replay(void) {
     orvia_audio_close(h);
 }
 
-#ifndef _WIN32
 enum { blocks = 4000 };
+#ifdef _WIN32
+static DWORD WINAPI producer(void *context) {
+#else
 static void *producer(void *context) {
+#endif
     Stream *s=context;
     size_t index=0;
     while (index<blocks*BLOCK) {
@@ -188,15 +191,26 @@ static void *producer(void *context) {
         if (atomic_load(&s->written)-atomic_load(&s->read)+count<=s->capacity) {
             audio_capture(s,buffer,count,2);
             index+=count;
-        } else sched_yield();
+        } else {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+        }
     }
-    return NULL;
+    return 0;
 }
 
 static void simultaneous_transfer(void) {
     Stream *s=open_stream(1,0,NULL);
+#ifdef _WIN32
+    HANDLE worker=CreateThread(NULL,0,producer,s,0,NULL);
+    assert(worker);
+#else
     pthread_t worker;
     assert(pthread_create(&worker,NULL,producer,s)==0);
+#endif
     const uint64_t timeout=audio_ticks()+15000;
     size_t index=0;
     while (index<blocks*BLOCK && audio_ticks()<timeout) {
@@ -209,10 +223,14 @@ static void simultaneous_transfer(void) {
         }
     }
     assert(index==blocks*BLOCK && !atomic_load(&s->dropped));
+#ifdef _WIN32
+    assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);
+    assert(CloseHandle(worker));
+#else
     assert(pthread_join(worker,NULL)==0);
+#endif
     orvia_audio_close((uint64_t)s);
 }
-#endif
 
 int main(void) {
     lifecycle();
@@ -220,9 +238,7 @@ int main(void) {
     capture_deadline();
     live_route();
     replay();
-#ifndef _WIN32
     simultaneous_transfer();
-#endif
     assert(active==0);
     puts("Audio queue checks passed");
 }

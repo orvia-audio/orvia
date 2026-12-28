@@ -1,8 +1,26 @@
 // Exercise the real queue without opening an OS endpoint. Compile this file
 // on its own, including the implementation for deterministic time injection.
 static unsigned long long simulated_ms;
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+// Exercise the actual Windows clock conversion in the period tests. A
+// millisecond override in audio_ticks would hide a switch to a coarse clock.
+static BOOL test_counter(LARGE_INTEGER *result) {
+    if (!simulated_ms) return QueryPerformanceCounter(result);
+    LARGE_INTEGER frequency;
+    if (!QueryPerformanceFrequency(&frequency)) return FALSE;
+    result->QuadPart = (simulated_ms * frequency.QuadPart + 999) / 1000;
+    return TRUE;
+}
+#define QueryPerformanceCounter test_counter
+#else
 #define ORVIA_TEST_TIME simulated_ms
+#endif
 #include "../platform/audio.c"
+#ifdef _WIN32
+#undef QueryPerformanceCounter
+#endif
 #include <assert.h>
 #include <stdio.h>
 #ifndef _WIN32
@@ -210,6 +228,9 @@ static void run_periods(size_t a, size_t b, size_t phase, int monitor, int drift
 }
 
 static void device_periods(void) {
+    simulated_ms=1000;
+    for (; simulated_ms<1020; ++simulated_ms) assert(audio_ticks()==simulated_ms);
+    simulated_ms=0;
     const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048, 3072, 4096};
     for (size_t i=0; i<sizeof(periods)/sizeof(periods[0]); ++i)
         for (size_t j=0; j<sizeof(periods)/sizeof(periods[0]); ++j)

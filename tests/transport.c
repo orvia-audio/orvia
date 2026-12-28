@@ -231,7 +231,7 @@ static void device_periods(void) {
     simulated_ms=1000;
     for (; simulated_ms<1020; ++simulated_ms) assert(audio_ticks()==simulated_ms);
     simulated_ms=0;
-    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048, 3072, 4096};
+    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048, 3072, 3840, 4096};
     for (size_t i=0; i<sizeof(periods)/sizeof(periods[0]); ++i)
         for (size_t j=0; j<sizeof(periods)/sizeof(periods[0]); ++j)
             for (int monitor=0; monitor<2; ++monitor) {

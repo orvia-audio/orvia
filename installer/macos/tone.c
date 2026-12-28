@@ -14,10 +14,23 @@ void orvia_audio_close(uint64_t);
 
 static const char source[] = "BlackHole16ch_UID", receiver[] = "BlackHole2ch_UID";
 
-// Request a 40 ms period on the hosted probe's two temporary loops.
-// Core Audio clients may have different periods on the same device.
+// The hosted probe can be descheduled for longer than a 40 ms period.
+// Use eight 10 ms blocks where the temporary loop allows it. The app
+// leaves device periods alone and other Core Audio clients may differ.
+static UInt32 probe_period(AudioObjectID id) {
+    const AudioObjectPropertyAddress range = {
+        kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    AudioValueRange sizes = {0};
+    UInt32 size = sizeof(sizes);
+    if (AudioObjectGetPropertyData(id, &range, 0, NULL, &size, &sizes) != noErr || size != sizeof(sizes)) return 0;
+    if (sizes.mMinimum <= 3840 && sizes.mMaximum >= 3840) return 3840;
+    if (sizes.mMinimum <= 1920 && sizes.mMaximum >= 1920) return 1920;
+    fprintf(stderr, "Unsupported loop period range %.0f to %.0f frames\n", sizes.mMinimum, sizes.mMaximum);
+    return 0;
+}
+
 static int check_periods(int prepare) {
-    const UInt32 requested = 1920;
     const char *devices[] = {source, receiver};
     const AudioObjectPropertyAddress translate = {
         kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
@@ -35,6 +48,8 @@ static int check_periods(int prepare) {
         OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &translate, sizeof(uid), &uid, &size, &id);
         CFRelease(uid);
         if (status != noErr || id == kAudioObjectUnknown) return 0;
+        const UInt32 requested = probe_period(id);
+        if (!requested) return 0;
         if (prepare && AudioObjectSetPropertyData(id, &period, 0, NULL, sizeof(requested), &requested) != noErr) {
             fprintf(stderr, "Could not configure the test period on %s\n", devices[i]);
             return 0;
@@ -174,7 +189,7 @@ static int measure(uint64_t playback, uint64_t reference, uint64_t capture, doub
     double out_right = analyze("Receiver R", after.right, expected);
     if (in_left == 0 || in_right == 0 || out_left == 0 || out_right == 0) {
         // Only retry when the independent reference itself had a gap, or
-        // the probe missed two complete periods during an interrupted take.
+        // the probe missed at least 80 ms during an interrupted take.
         if (has_gap(&before) || (longest >= 80 && has_gap(&after))) return interrupted;
         return 3;
     }

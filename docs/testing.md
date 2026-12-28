@@ -36,7 +36,7 @@ bash installer/macos/test-package.sh dist/*-aarch64.dmg
 
 The unmodified compiler runtime expects macOS 14.4. [compile.py](../installer/compile.py) links release IR for 13.0 and redirects four synchronization calls to [wait.c](../installer/macos/wait.c). The wrapper selects system functions on 14.4+ and a condition variable implementation on earlier releases. Exercise that path on a newer host with `python3 installer/compile.py arm64 --test-fallback` and `python3 tests/launch.py target/fallback/arm64/orvia`.
 
-The app is ad-hoc signed. If Gatekeeper blocks first launch, review the app in **System Settings → Privacy & Security**. The automated driver test runs only on a disposable GitHub-hosted runner. It temporarily adds two BlackHole loops and removes the drivers after the test.
+The app is ad-hoc signed. If Gatekeeper blocks first launch, review the app in **System Settings → Privacy & Security**. The automated driver test runs only on a disposable GitHub-hosted runner. It temporarily adds two BlackHole loops and removes the drivers after the test. After a one-second warm-up it measures both channels at the source and receiver in four two-second windows per gain. Each window must be within 6 Hz of 440 Hz and within 5% of the expected amplitude. The log reports the longest interval near silence, plus any missing and dropped frames seen by the engine. Repeated windows with at least a millisecond of near silence fail the test.
 
 ### Building on an Intel Mac
 

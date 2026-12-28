@@ -75,13 +75,46 @@ def test(engine, work, tone):
             time.sleep(.25)
         else:
             raise RuntimeError((state / "engine-log.txt").read_text())
-        normal = float(subprocess.check_output([tone], timeout=15))
+
+        def measure():
+            gain = settings["gain_percent"]
+            lease.touch()
+            with subprocess.Popen([tone, str(gain)], stdout=subprocess.PIPE, text=True) as probe:
+                deadline = time.monotonic() + 20
+                previous = None
+                try:
+                    while True:
+                        lease.touch()
+                        report = json.loads(status.read_text())
+                        if process.poll() is not None or "Streaming" not in report["message"]:
+                            raise RuntimeError("Engine lost the route during the tone")
+                        counts = report["missing_frames"], report["dropped_frames"]
+                        if counts != previous:
+                            print(f"Gain {gain}%, engine missing {counts[0]}, dropped {counts[1]}", flush=True)
+                            if any(counts):
+                                print("::warning::The engine reported a buffer interruption", flush=True)
+                            previous = counts
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Tone measurement timed out")
+                        try:
+                            value, _ = probe.communicate(timeout=.5)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    if probe.poll() is None:
+                        probe.kill()
+                if probe.returncode:
+                    raise RuntimeError(f"Tone measurement failed with status {probe.returncode}")
+                return float(value)
+
+        normal = measure()
         settings["gain_percent"] = 50
         (state / "edit").write_text(json.dumps(settings))
         (state / "edit").replace(state / "settings.json")
         lease.touch()
         time.sleep(1)
-        quiet = float(subprocess.check_output([tone], timeout=15))
+        quiet = measure()
         if not .45 < quiet / normal < .55:
             raise AssertionError(f"Expected half amplitude, got {quiet / normal:.4f}")
         print(f"Recorded through the virtual microphone. Gain ratio {quiet / normal:.4f}")

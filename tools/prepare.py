@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -28,6 +30,27 @@ WGPU = (
 )
 
 
+def download(url, payload):
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=90) as response, payload.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            return
+        except urllib.error.HTTPError as error:
+            error.close()
+            if attempt == 2 or error.code not in (408, 500, 502, 503, 504):
+                raise
+        except urllib.error.URLError as error:
+            if attempt == 2 or not isinstance(error.reason, (TimeoutError, ConnectionError)):
+                raise
+        except (TimeoutError, ConnectionError):
+            if attempt == 2:
+                raise
+        delay = 2 ** (attempt + 1)
+        print(f"Temporary download failure. Retrying in {delay} s", file=sys.stderr)
+        time.sleep(delay)
+
+
 def fetch(artifact, destination):
     url, expected = artifact
 
@@ -43,8 +66,7 @@ def fetch(artifact, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         payload = Path(tmp, "payload")
-        with urllib.request.urlopen(url, timeout=90) as response, payload.open("wb") as out:
-            shutil.copyfileobj(response, out)
+        download(url, payload)
         if digest(payload) != expected:
             raise SystemExit(f"Digest mismatch for {url}")
         payload.replace(destination)

@@ -14,8 +14,8 @@ void orvia_audio_close(uint64_t);
 
 static const char source[] = "BlackHole16ch_UID", receiver[] = "BlackHole2ch_UID";
 
-// Only the disposable loops on a hosted runner use a 40 ms period. Setting
-// this before launching the engine also detects unintended device writes.
+// Request a 40 ms period on the hosted probe's two temporary loops.
+// Core Audio clients may have different periods on the same device.
 static int check_periods(int prepare) {
     const UInt32 requested = 1920;
     const char *devices[] = {source, receiver};
@@ -133,6 +133,10 @@ static void receive(Trace *t, uint64_t stream) {
 // gaps already present at the input from changes introduced later.
 static int measure(uint64_t playback, uint64_t reference, uint64_t capture, double expected) {
     Frame tone[chunk];
+    // Discard capture from before the command, while the engine was
+    // starting or changing gain. The one-second warm-up follows this.
+    while (orvia_audio_pull(reference, tone, 2 * chunk, 0) == chunk) {}
+    while (orvia_audio_pull(capture, tone, 2 * chunk, 0) == chunk) {}
     for (int i = 0; i < chunk; ++i) {
         float value = 0.25 * sin(i * 440 * (2 * M_PI / rate));
         tone[i] = (Frame){value, value};
@@ -159,21 +163,34 @@ static int measure(uint64_t playback, uint64_t reference, uint64_t capture, doub
     double out_right = analyze("Receiver R", after.right, expected);
     if (in_left == 0 || in_right == 0 || out_left == 0 || out_right == 0) return 3;
     printf("%.7f\n", (out_left + out_right) / 2);
+    fflush(stdout);
     return 0;
+}
+
+static int session(uint64_t out, uint64_t ref, uint64_t in) {
+    if (!out || !ref || !in) return 4;
+    if (!check_periods(0)) return 6;
+    puts("ready");
+    fflush(stdout);
+    for (int gain = 100; gain >= 50; gain -= 50) {
+        int command;
+        if (scanf("%d", &command) != 1 || command != gain) return 5;
+        if (!check_periods(0)) return 6;
+        int result = measure(out, ref, in, gain / 400.0);
+        if (result != 0) return result;
+    }
+    return check_periods(0) ? 0 : 6;
 }
 
 int main(int argc, char **argv) {
     if (!present()) return 1;
     if (argc == 2 && strcmp(argv[1], "--check") == 0) return 0;
-    if (argc == 2 && strcmp(argv[1], "--prepare") == 0) return check_periods(1) ? 0 : 6;
-    if (argc != 2 || (strcmp(argv[1], "100") && strcmp(argv[1], "50"))) return 5;
-    if (!check_periods(0)) return 6;
-    double expected = strcmp(argv[1], "100") == 0 ? .25 : .125;
+    if (argc != 2 || strcmp(argv[1], "--session")) return 5;
+    if (!check_periods(1)) return 6;
     uint64_t out = orvia_audio_open(source, strlen(source), 0, 0, 0);
     uint64_t ref = orvia_audio_open(source, strlen(source), 1, 0, 0);
     uint64_t in = orvia_audio_open(receiver, strlen(receiver), 1, 0, 0);
-    int result = out && ref && in && check_periods(0) ? measure(out, ref, in, expected) : 4;
-    if (!check_periods(0)) result = 6;
+    int result = session(out, ref, in);
     orvia_audio_close(in);
     orvia_audio_close(ref);
     orvia_audio_close(out);

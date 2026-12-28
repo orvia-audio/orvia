@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -55,7 +56,34 @@ def loops(work):
             print("Removed temporary BlackHole drivers")
 
 
+def read_probe(probe, observe=None):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if observe:
+            observe()
+        if select.select([probe.stdout], [], [], .5)[0]:
+            line = probe.stdout.readline()
+            if line:
+                return line.strip()
+            raise RuntimeError(f"Tone measurement failed with status {probe.wait(timeout=5)}")
+    raise TimeoutError("Tone measurement timed out")
+
+
 def test(engine, work, tone):
+    # Keep the client that configured the loops alive while the engine runs.
+    with subprocess.Popen([tone, "--session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
+        try:
+            if read_probe(probe) != "ready":
+                raise RuntimeError("Unexpected response from the tone generator")
+            check_gain(engine, work, probe)
+            if probe.wait(timeout=5) != 0:
+                raise RuntimeError(f"Tone generator exited with status {probe.returncode}")
+        finally:
+            if probe.poll() is None:
+                probe.kill()
+
+
+def check_gain(engine, work, probe):
     state = work / "Library/Application Support/Orvia"
     state.mkdir(parents=True)
     settings = {"input": "coreaudio:BlackHole16ch_UID", "output": "coreaudio:BlackHole2ch_UID",
@@ -79,34 +107,23 @@ def test(engine, work, tone):
         def measure():
             gain = settings["gain_percent"]
             lease.touch()
-            with subprocess.Popen([tone, str(gain)], stdout=subprocess.PIPE, text=True) as probe:
-                deadline = time.monotonic() + 20
-                previous = None
-                try:
-                    while True:
-                        lease.touch()
-                        report = json.loads(status.read_text())
-                        if process.poll() is not None or "Streaming" not in report["message"]:
-                            raise RuntimeError("Engine lost the route during the tone")
-                        counts = report["missing_frames"], report["dropped_frames"]
-                        if counts != previous:
-                            print(f"Gain {gain}%, engine missing {counts[0]}, dropped {counts[1]}", flush=True)
-                            if any(counts):
-                                print("::warning::The engine reported a buffer interruption", flush=True)
-                            previous = counts
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Tone measurement timed out")
-                        try:
-                            value, _ = probe.communicate(timeout=.5)
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                finally:
-                    if probe.poll() is None:
-                        probe.kill()
-                if probe.returncode:
-                    raise RuntimeError(f"Tone measurement failed with status {probe.returncode}")
-                return float(value)
+            previous = None
+
+            def observe():
+                nonlocal previous
+                lease.touch()
+                report = json.loads(status.read_text())
+                if process.poll() is not None or "Streaming" not in report["message"]:
+                    raise RuntimeError("Engine lost the route during the tone")
+                counts = report["missing_frames"], report["dropped_frames"]
+                if counts != previous:
+                    print(f"Gain {gain}%, engine missing {counts[0]}, dropped {counts[1]}", flush=True)
+                    if any(counts):
+                        print("::warning::The engine reported a buffer interruption", flush=True)
+                    previous = counts
+
+            print(gain, file=probe.stdin, flush=True)
+            return float(read_probe(probe, observe))
 
         normal = measure()
         settings["gain_percent"] = 50
@@ -149,5 +166,4 @@ if __name__ == "__main__":
                 time.sleep(.5)
             else:
                 raise RuntimeError("Both virtual loops must be available")
-            run(tone, "--prepare")
             test(Path(sys.argv[1]).resolve(strict=True), work, tone)

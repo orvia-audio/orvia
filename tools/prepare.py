@@ -50,6 +50,27 @@ def fetch(artifact, destination):
         payload.replace(destination)
 
 
+def apple_audio_header(destination):
+    # Even a zero period requests a write to the shared Core Audio device
+    # in this version. Keep miniaudio's subsequent read of the real period.
+    original = ROOT / "target/native/miniaudio.h"
+    fetch(MINIAUDIO, original)
+    data = original.read_bytes()
+    setter = (b"((ma_AudioObjectSetPropertyData_proc)pContext->coreaudio.AudioObjectSetPropertyData)"
+              b"(deviceObjectID, &propAddress, 0, NULL, sizeof(chosenBufferSizeInFrames), &chosenBufferSizeInFrames);")
+    if data.count(setter) != 1:
+        raise SystemExit("Review the shared Core Audio buffer size in the new miniaudio header")
+    data = data.replace(setter, b"/* Orvia: preserve the device's current buffer size. */")
+    data = b"#define ORVIA_PRESERVE_COREAUDIO_PERIOD 1\n" + data
+    if destination.is_file() and destination.read_bytes() == data:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        header = Path(tmp, "miniaudio.h")
+        header.write_bytes(data)
+        header.replace(destination)
+
+
 def toolchain():
     suffix, expected = TOOLCHAINS[sys.platform]
     name = f"blood-{VERSION}-{suffix}"
@@ -71,7 +92,9 @@ def main():
     args = parser.parse_args()
     if args.compiler:
         toolchain()
-    if args.miniaudio or sys.platform in ("win32", "darwin"):
+    if args.miniaudio or sys.platform == "darwin":
+        apple_audio_header(ROOT / "platform/vendor/miniaudio.h")
+    elif sys.platform == "win32":
         fetch(MINIAUDIO, ROOT / "platform/vendor/miniaudio.h")
     if args.wgpu:
         archive = ROOT / "target/wgpu-linux-x86_64-release.zip"

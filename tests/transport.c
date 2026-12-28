@@ -157,6 +157,34 @@ static void live_route(void) {
     orvia_audio_close(h);
 }
 
+// Devices deliver their own periods. The worker consumes only complete
+// 10 ms blocks, even when neither end of a callback aligns with a block.
+static void device_periods(void) {
+    const size_t periods[] = {128, 371, 480, 512, 960, 1024, 1920, 2048};
+    Frame signal[2048], rendered[2048], block[BLOCK];
+    for (size_t i=0; i<2048; ++i) signal[i]=(Frame){.25f,-.5f};
+    for (size_t k=0; k<sizeof(periods)/sizeof(periods[0]); ++k) {
+        size_t n=periods[k];
+        Stream *in=open_stream(1,1,NULL), *out=open_stream(0,1,NULL);
+        uint64_t mic=(uint64_t)in, cable=(uint64_t)out;
+        for (size_t i=0; i<200; ++i) {
+            audio_capture(in,signal,n,2);
+            while (orvia_audio_counter(mic,3)>=BLOCK) {
+                assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
+                assert(orvia_audio_push(cable,block,2*BLOCK)==BLOCK);
+            }
+            audio_playback(out,rendered,n,2);
+            if (atomic_load(&out->started))
+                assert(!memcmp(signal,rendered,n*sizeof(Frame)));
+        }
+        assert(atomic_load(&out->started));
+        assert(!orvia_audio_counter(cable,1) && !orvia_audio_counter(cable,2));
+        assert(!orvia_audio_counter(mic,2) && orvia_audio_counter(mic,3)==200*n%BLOCK);
+        orvia_audio_close(mic);
+        orvia_audio_close(cable);
+    }
+}
+
 static void replay(void) {
     Stream *out = open_stream(0,0,NULL);
     uint64_t h = (uint64_t)out;
@@ -245,6 +273,7 @@ int main(void) {
     channel_layouts();
     capture_deadline();
     live_route();
+    device_periods();
     replay();
     simultaneous_transfer();
     assert(active==0);

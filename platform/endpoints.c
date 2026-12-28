@@ -15,6 +15,9 @@
 #endif
 #define MINIAUDIO_IMPLEMENTATION
 #include "vendor/miniaudio.h"
+#if defined(__APPLE__) && !defined(ORVIA_PRESERVE_COREAUDIO_PERIOD)
+#error "Run python3 tools/prepare.py to prepare the macOS audio backend"
+#endif
 
 #ifndef _WIN32
 int audio_discover(Endpoints *list, const char *required_output) {
@@ -63,9 +66,11 @@ int audio_start(Stream *s, const char *name) {
 #endif
     ma_device_config config=ma_device_config_init(s->input ? ma_device_type_capture : ma_device_type_playback);
     config.sampleRate=48000;
-    config.periodSizeInFrames=480;
     config.noFixedSizedCallback=MA_TRUE;
+#ifdef _WIN32
+    config.periodSizeInFrames=480;
     config.wasapi.noAutoStreamRouting=MA_TRUE;
+#endif
     // Leave channel counts at zero to expose native device lanes to audio.c.
     config.dataCallback=callback;
     config.notificationCallback=changed;

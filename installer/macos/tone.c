@@ -1,6 +1,8 @@
 // Inject a reference into the 16-channel test loop and measure the two-channel
 // loop independently of Orvia's own meters. Never select a system default.
 #include "../../platform/audio.h"
+#include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -11,6 +13,44 @@ uint64_t orvia_audio_counter(uint64_t, uint32_t);
 void orvia_audio_close(uint64_t);
 
 static const char source[] = "BlackHole16ch_UID", receiver[] = "BlackHole2ch_UID";
+
+// Only the disposable loops on a hosted runner use a 40 ms period. Setting
+// this before launching the engine also detects unintended device writes.
+static int check_periods(int prepare) {
+    const UInt32 requested = 1920;
+    const char *devices[] = {source, receiver};
+    const AudioObjectPropertyAddress translate = {
+        kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    const AudioObjectPropertyAddress period = {
+        kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    const char *host = getenv("RUNNER_ENVIRONMENT");
+    if (!host || strcmp(host, "github-hosted")) return 0;
+    for (int i = 0; i < 2; ++i) {
+        CFStringRef uid = CFStringCreateWithCString(NULL, devices[i], kCFStringEncodingUTF8);
+        if (!uid) return 0;
+        AudioObjectID id = kAudioObjectUnknown;
+        UInt32 size = sizeof(id);
+        OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &translate, sizeof(uid), &uid, &size, &id);
+        CFRelease(uid);
+        if (status != noErr || id == kAudioObjectUnknown) return 0;
+        if (prepare && AudioObjectSetPropertyData(id, &period, 0, NULL, sizeof(requested), &requested) != noErr) {
+            fprintf(stderr, "Could not configure the test period on %s\n", devices[i]);
+            return 0;
+        }
+        UInt32 frames = 0;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            size = sizeof(frames);
+            if (AudioObjectGetPropertyData(id, &period, 0, NULL, &size, &frames) != noErr) return 0;
+            if (frames == requested || !prepare) break;
+            audio_wait_ms(20);
+        }
+        fprintf(stderr, "%s period: %u frames\n", devices[i], (unsigned)frames);
+        if (frames != requested) return 0;
+    }
+    return 1;
+}
 
 static int present(void) {
     Endpoints list = {0};
@@ -125,12 +165,15 @@ static int measure(uint64_t playback, uint64_t reference, uint64_t capture, doub
 int main(int argc, char **argv) {
     if (!present()) return 1;
     if (argc == 2 && strcmp(argv[1], "--check") == 0) return 0;
+    if (argc == 2 && strcmp(argv[1], "--prepare") == 0) return check_periods(1) ? 0 : 6;
     if (argc != 2 || (strcmp(argv[1], "100") && strcmp(argv[1], "50"))) return 5;
+    if (!check_periods(0)) return 6;
     double expected = strcmp(argv[1], "100") == 0 ? .25 : .125;
     uint64_t out = orvia_audio_open(source, strlen(source), 0, 0, 0);
     uint64_t ref = orvia_audio_open(source, strlen(source), 1, 0, 0);
     uint64_t in = orvia_audio_open(receiver, strlen(receiver), 1, 0, 0);
-    int result = out && ref && in ? measure(out, ref, in, expected) : 4;
+    int result = out && ref && in && check_periods(0) ? measure(out, ref, in, expected) : 4;
+    if (!check_periods(0)) result = 6;
     orvia_audio_close(in);
     orvia_audio_close(ref);
     orvia_audio_close(out);

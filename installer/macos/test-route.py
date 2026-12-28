@@ -61,7 +61,7 @@ def test(engine, work, tone):
     settings = {"input": "coreaudio:BlackHole16ch_UID", "output": "coreaudio:BlackHole2ch_UID",
                 "gain_percent": 100, "suppress_noise": False}
     (state / "settings.json").write_text(json.dumps(settings))
-    lease = state / "observe"
+    lease = state / "observe-summary"
     status = state / "status.json"
     lease.touch()
     process = subprocess.Popen([engine], env=dict(os.environ, HOME=str(work)))
@@ -149,4 +149,5 @@ if __name__ == "__main__":
                 time.sleep(.5)
             else:
                 raise RuntimeError("Both virtual loops must be available")
+            run(tone, "--prepare")
             test(Path(sys.argv[1]).resolve(strict=True), work, tone)

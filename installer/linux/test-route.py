@@ -1,5 +1,6 @@
 """Record a generated tone through the installed Orvia PipeWire microphone."""
 
+import argparse
 import array
 import contextlib
 import json
@@ -21,6 +22,12 @@ def wait_for(check, message, timeout=10):
         time.sleep(0.1)
     raise RuntimeError(message)
 
+
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("--resample", action="store_true",
+                 help="Check only the 44.1 kHz mono input through the 48 kHz receiver")
+resample = cli.parse_args().resample
+input_rate = 44100 if resample else 48000
 
 with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     env = {**os.environ, "XDG_RUNTIME_DIR": tmp, "XDG_DATA_HOME": tmp,
@@ -49,6 +56,12 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     wait_for(lambda: status.exists() and json.loads(status.read_text())["message"]
              == "Choose a virtual output in microphone settings",
              "An unset output should wait for device selection")
+    if resample:
+        env["XDG_CONFIG_HOME"] = tmp
+        config = Path(tmp, "pipewire/pipewire.conf.d")
+        config.mkdir(parents=True)
+        (config / "rate.conf").write_text(
+            "context.properties = { default.clock.rate = 44100 default.clock.allowed-rates = [ 44100 ] }\n")
     start("pipewire")
     wait_for(lambda: Path(tmp, "pipewire-0").is_socket(), "PipeWire did not start")
     start("wireplumber")
@@ -60,7 +73,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
                                     ("sources", "orvia_microphone", "Orvia Microphone")]:
         devices = json.loads(run("pactl", "--format=json", "list", kind))
         assert next(d["description"] for d in devices if d["name"] == name) == description
-    run("pactl", "load-module", "module-null-sink", "sink_name=test_input", "rate=48000")
+    run("pactl", "load-module", "module-null-sink", "sink_name=test_input", f"rate={input_rate}")
 
     def microphone(*options):
         return run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
@@ -79,8 +92,8 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     (state / "observe").touch()
     wait_for(lambda: status.exists() and "Streaming" in json.loads(status.read_text())["message"],
              "Orvia did not start streaming")
-    samples = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / 48000))
-                                for i in range(48000 * 2)))
+    samples = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / input_rate))
+                                for i in range(input_rate * 2)))
     raw = Path(tmp, "recording.raw")
     with raw.open("wb") as output:
         recorder = start("parec", "-d", "orvia_microphone", "--latency-msec=20", "--raw", "--format=s16le",
@@ -92,7 +105,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
         (state / "observe").unlink(missing_ok=True)
         with tone.open("rb") as source:
             player = start("pacat", "-d", "test_input", "--latency-msec=20", "--raw", "--format=s16le",
-                           "--channels=1", "--rate=48000", stdin=source)
+                           "--channels=1", f"--rate={input_rate}", stdin=source)
             def measured_tone():
                 report = json.loads(status.read_text())
                 hz = (report.get("spectrum") or {}).get("peak_hz")
@@ -113,6 +126,12 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
         snapshot = json.loads(status.read_text()) if status.exists() else {}
         snapshot.pop("signal", None)
         raise AssertionError(f"440 Hz amplitude {amplitude:.0f} in {len(captured)} samples; engine {snapshot}")
+    if resample:
+        assert "44100" in run("pw-metadata", "-n", "settings", "0", "clock.rate")
+        (state / f"stop-engine-{engine.pid}").touch()
+        assert engine.wait(timeout=10) == 0
+        print(f"44.1 kHz mono to 48 kHz receiver, 440 Hz amplitude {amplitude:.0f}.")
+        raise SystemExit(0)
     # Equal spectrum frames need a heartbeat. Counter changes still publish immediately.
     spectrum_lease = state / "observe-spectrum"
     spectrum_lease.touch()

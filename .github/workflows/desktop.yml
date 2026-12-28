@@ -75,6 +75,7 @@ jobs:
           sudo apt-get install -y ./dist/*.deb
           xvfb-run -a dbus-run-session -- python3 tests/launch.py /usr/bin/orvia
           xvfb-run -a dbus-run-session -- python3 installer/linux/test-tray.py /usr/bin/orvia-engine
+          xvfb-run -a dbus-run-session -- python3 installer/linux/test-route.py --resample
           xvfb-run -a dbus-run-session -- python3 installer/linux/test-route.py
       - uses: actions/upload-artifact@v7.0.2
         with:

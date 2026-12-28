@@ -1,0 +1,199 @@
+namespace orvia
+
+const INK: u32 = 0x252c2d
+const PANEL: u32 = 0x23292a
+const PAPER: u32 = 0xf7f4f0
+const MUTED: u32 = 0x566366
+const ACCENT: u32 = 0xb4472b
+const PEACH: u32 = 0xffdcc8
+const ACTIVE: u32 = 0xff8658
+const LIGHT: u32 = 0xffba95
+const BORDER: u32 = 0xe0dad2
+const WHITE: u32 = 0xffffff
+const QUIET: u32 = 0xc2cbca
+
+fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value,1.0) }
+
+fn fill(mut v: ui.View<Msg>, value: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(value)), radius })
+}
+
+// The Linux renderer has a single fallback face. Select the installed CJK
+// face explicitly for Japanese labels and localized device descriptions.
+fn cjk(bytes: [u8]) -> bool {
+    if !std.os.linux() { return false }
+    for b in bytes { if b >= 0xe3 { return true } }
+    false
+}
+
+fn font(mut v: ui.View<Msg>, size: f32, color: u32, label: str) -> ui.StyleId {
+    let face = if cjk(label) { ui.FACE_USER } else { 0u8 }
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font { size_pt: size, face, explicit_face: true } })
+}
+
+fn text(mut v: ui.View<Msg>, key: str, label: str, size: f32, color: u32) {
+    let style = font(mut v,size,color,label)
+    v.text(key,label,style)
+}
+
+fn rule(mut v: ui.View<Msg>, color: u32) {
+    let style = fill(mut v,color,0.0)
+    v.rect("rule",ui.Box { h: .Fixed(1.0), style })
+}
+
+fn gap(mut v: ui.View<Msg>) { v.spacer("space",.Fill,.Fixed(1.0)) }
+
+fn line(height: f32) -> ui.Box { ui.Box { h: .Fixed(height), gap: 8.0, align: .Center } }
+
+fn heading(mut v: ui.View<Msg>, mark: Glyph, label: str) {
+    icon(mut v,mark,20.0,ACCENT)
+    text(mut v,"heading",label,16.0,INK)
+    v.describe_heading()
+}
+
+fn card(mut v: ui.View<Msg>, key: str, spacing: f32, draw: (mut ui.View<Msg>) -> ()) {
+    let style = v.style(ui.Style { bg: .Some(rgb(WHITE)), border: .Some(rgb(BORDER)), border_w: 1.0, radius: 12.0 })
+    v.col(key,ui.Box { gap: spacing, pad: ui.Insets.all(17.0), style }) { mut body => draw(mut body) }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, mark: Option<Glyph>, active: bool, msg: Msg, enabled: bool = true) {
+    let style = v.style(ui.Style {
+        opacity: if enabled { 1.0 } else { 0.5 }
+        bg: .Some(rgb(if active { PEACH } else { 0xfbf9f6 }))
+        hover_bg: .Some(rgb(if active { 0xffd1b5 } else { 0xf2ede7 }))
+        pressed_bg: .Some(rgb(0xefd4c6))
+        border: .Some(rgb(if active { ACTIVE } else { BORDER }))
+        border_w: 1.0
+        radius: 6.0
+    })
+    let height = if msg is .Apply { 44.0f32 } else { 37.0f32 }
+    let padding = if v.width() < 660.0 { 7.0f32 } else { 13.0f32 }
+    v.row(key,ui.Box { w: .Hug, h: .Fixed(height), min_w: if msg is .Primary { 148.0 } else { 0.0 },
+                       pad: ui.Insets.xy(padding,0.0), gap: 8.0, style, align: .Center, justify: .Center }) { mut r =>
+        if mark is .Some(g) { icon(mut r,g,16.0,INK) }
+        text(mut r,"title",label,14.0,INK)
+    }
+    if !enabled { v.describe(ui.DISABLED,label); return }
+    v.on_click(msg)
+    v.describe_click_label(label)
+}
+
+fn toggle(s: Panel, mut v: ui.View<Msg>, key: str, label: str, checked: bool, msg: Msg) {
+    let state = if checked { s.t("On","オン") } else { s.t("Off","オフ") }
+    v.row(key,ui.Box { w: .Hug, h: .Fixed(36.0), pad: ui.Insets.xy(8.0,0.0), align: .Center, gap: 8.0 }) { mut r =>
+        let track = fill(mut r,if checked { ACCENT } else { 0x858c8c },10.0)
+        r.row("track",ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), pad: ui.Insets.all(3.0),
+                    style: track, align: .Center, justify: if checked { .End } else { .Start } }) { mut b =>
+            let knob = fill(mut b,WHITE,7.0)
+            b.rect("knob",ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob })
+        }
+        text(mut r,"value",state,16.0,INK)
+    }
+    v.on_click(msg)
+    v.describe_switch(checked)
+    v.describe_click_label(label)
+}
+
+fn nav(s: Panel, mut v: ui.View<Msg>, page: Page, image: Glyph) {
+    let active = page == s.page
+    let label = s.title(page)
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if active { 0x394140 } else { PANEL }))
+        hover_bg: .Some(rgb(0x414b49))
+        border: .Some(rgb(if active { 0x4a5352 } else { PANEL }))
+        border_w: 1.0, radius: 6.0
+    })
+    v.row("$page",ui.Box { style, h: .Fixed(44.0), pad: ui.Insets { left: 11.0, right: 0.0 }, gap: 6.0, align: .Center }) { mut row =>
+        let ink = if active { LIGHT } else { 0xe1e5e1 }
+        icon(mut row,image,20.0,ink)
+        text(mut row,"title",label,16.0,ink)
+    }
+    v.on_click(.Go(page))
+    v.describe_click_label(label)
+}
+
+fn sidebar(s: Panel, mut v: ui.View<Msg>) {
+    let style = fill(mut v,PANEL,0.0)
+    v.col("side",ui.Box { style, w: .Fixed(160.0), h: .Fill, gap: 4.0,
+                           pad: ui.Insets { left: 12.0, right: 12.0, top: 12.0, bottom: 12.0 } }) { mut side =>
+        side.row("brand",ui.Box { h: .Fixed(64.0), pad: ui.Insets.xy(9.0,0.0), align: .Center, gap: 9.0 }) { mut r =>
+            r.canvas("mark",ui.Size { w: 28.0, h: 28.0 }) { mut c, _ =>
+                let st = ui.canvas.StrokeStyle { ink: rgb(0xffb680), width: 2.0 }
+                ring(mut c,st,1.0,14.0,14.0,12.0)
+                ring(mut c,st,1.0,14.0,14.0,6.0)
+            }
+            text(mut r,"name","Orvia",20.0,WHITE)
+        }
+        nav(s,mut side,.Mixer,.Adjust)
+        nav(s,mut side,.Devices,.Cable)
+        nav(s,mut side,.Mic,.Mic)
+        side.spacer("bottom",.Fixed(1.0),.Fill)
+        nav(s,mut side,.Preferences,.Settings)
+    }
+}
+
+fn draw(s: Panel, mut v: ui.View<Msg>) {
+    let style = fill(mut v,PAPER,0.0)
+    let width = v.width()-if s.test_only { 40.0 } else { 200.0 }
+    v.stack("layout",ui.Box.fill()) { mut layout =>
+        body(s,mut layout,style,width)
+        if s.error != "" || (s.page is .Preferences && s.updates.show) { notification(s,mut layout) }
+        if s.picker is .Some(side) { menu(s,mut layout,side) }
+    }
+}
+
+fn body(s: Panel, mut v: ui.View<Msg>, style: ui.StyleId, width: f32) {
+    v.row("body",ui.Box { h: .Fill, style }) { mut root =>
+        if !s.test_only { sidebar(s,mut root) }
+        root.scroll("page-${s.page}",ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut content =>
+            content.row("title",line(38.0)) { mut r =>
+                let title = if s.guide.kind is .Tone { s.t("Tone setup","音質調整の自動設定") } else { s.title(s.page) }
+                text(mut r,"name",title,24.0,INK)
+                r.describe_heading()
+                if s.test_only && s.status is .Some(report) {
+                    gap(mut r)
+                    let label = s.t("Audio engine","音声エンジン")
+                    let caption = ellipsis(mut r,"$label · ${report.version}",width-230.0)
+                    text(mut r,"engine",caption,14.0,MUTED)
+                }
+                if !s.test_only && s.prefs.check_updates_automatically && s.updates.available(s.version) is .Some(tag) {
+                    gap(mut r)
+                    let label = s.t("Update available","更新があります")
+                    let caption = if width < 530.0 { "v$tag" } else { "$label · v$tag" }
+                    let fit = ellipsis(mut r,caption,width-285.0)
+                    button(mut r,"available",fit,.Some(.Open),true,.Releases)
+                }
+            }
+            match s.page {
+                .Mixer if s.guide.kind is .Tone => tone_view(s,mut content)
+                .Mic if s.guide.kind is .Suppression => adjust_view(s,mut content)
+                .Mixer => mixer(s,mut content,width.max(320.0))
+                .Devices => devices_page(s,mut content)
+                .Mic => mic_page(s,mut content)
+                .Preferences => preferences(s,mut content)
+            }
+        }
+    }
+}
+
+fn notification(s: Panel, mut v: ui.View<Msg>) {
+    let label = if s.error != "" { s.error.clone() } else { s.update_note() }
+    let problem = s.error != "" || s.updates.progress is .Network | .Invalid
+    let current = !problem && !s.updates.checking() && s.updates.available(s.version) is .None
+    let edge = if problem { ACCENT } else if current { 0x137447u32 } else { 0x32678a }
+    let bg = if problem { 0xffefe8u32 } else if current { 0xeaf6eeu32 } else { 0xecf4f9u32 }
+    let mark = if problem { Glyph.Alert } else if current { Glyph.Check } else { Glyph.Info }
+    let pad = ui.Insets { left: if s.test_only { 8.0 } else { 172.0 }, right: 8.0, bottom: 8.0 }
+    v.col("notice",ui.Box { h: .Fill, pad, justify: .End }) { mut area =>
+        let style = area.style(ui.Style {
+            overlay: true, blocks_input: false, bg: .Some(rgb(bg)), border: .Some(rgb(edge)), border_w: 1.0, radius: 6.0
+        })
+        area.row("message",ui.Box { style, pad: ui.Insets.all(9.0), align: .Center, gap: 8.0 }) { mut r =>
+            icon(mut r,mark,18.0,edge)
+            let text_style = font(mut r,14.0,INK,label)
+            r.text_box("text",label,.Fill,.Hug,text_style)
+            r.describe_live_polite()
+            button(mut r,"dismiss",s.t("Dismiss","閉じる"),.None,false,.Dismiss)
+        }
+    }
+}

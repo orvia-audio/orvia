@@ -1,22 +1,22 @@
 # Contributing
 
-Write code comments, Rustdoc and commits in English. Keep each commit focused. Document exported Rust items, including units and failure conditions. Give keyboard and pointer input the same behavior and keep focus visible.
+Write comments and commits in English. Keep each commit focused. Document units and failure conditions at public boundaries. Give keyboard and pointer input the same behavior and keep focus visible.
 
 ## Checks
 
+Follow the [platform setup](docs/testing.md). Run these checks from the workspace root.
+
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo test --locked -p dfn3_rs
-cargo doc --workspace --no-deps --locked
+blood pkg fetch
+blood --frozen lint mix desktop engine orvia measure
+blood --frozen test mix desktop engine orvia --release --engine native
 ```
 
-The Linux build resolves `xattr 0.2.3` through GPUI's `zed-async-tar` dependency. It uses the Linux `libc::ENOATTR` alias removed in libc 0.2.190. Keep libc at 0.2.189 and mio at 1.2.4 while this dependency remains. Mio 1.2.5 requires libc 0.2.190 or newer.
+Keep device callbacks bounded. Do model inference off the device thread and keep disk access on the control or recording side. For audio changes, run the transport and [listening checks](docs/testing.md#audio-routing-checks). Include block times for the affected workloads in your review.
 
-## Updating dependency forks
+## Dependencies
 
-The [orvia-audio forks](https://github.com/orgs/orvia-audio/repositories?type=fork) keep Orvia's changes on the `orvia` branch. To update a dependency, bring the upstream release into its fork, review the remaining changes, then update the pinned commit in Cargo.toml and refresh Cargo.lock. The RNNoise comparison tests use a separate crates.io dependency as their reference.
+The compiler version in `workspace.blood` and the archive checksums in [tools/prepare.py](tools/prepare.py) must agree. Update package requirements in `package.blood`, run `blood pkg lock`, review `package.lock` and verify a fresh fetch. Check native header and library hashes and update [licenses](licenses) when changing those dependencies. A model update must include the new layout, reference tests, provenance and the hashes checked by [distribution.py](installer/distribution.py).
 
 ## UI snapshots
 
@@ -24,7 +24,7 @@ Use the [snapshot reviewer](https://orvia.s7a.dev/review/) to step through scree
 
 For a pull request, open the review link in its Linux CI summary, or choose **Compare → PR** and enter the PR head SHA. The viewer compares committed baselines from the merge base to the head, including fork PRs. If rendering differs from the committed baselines, the Linux check publishes the actual images in its difference artifact.
 
-Ubuntu 24.04 CI renders each mixer screen in English and Japanese at 96 DPI. The fixtures use synthetic devices, a fixed waveform and a silent recording. Install the Linux dependencies from the desktop workflow and run:
+Ubuntu 24.04 CI renders each mixer screen in English and Japanese at 96 DPI. The fixtures use synthetic devices, a fixed waveform and a silent recording. Install the Linux dependencies from the desktop workflow and run the following check.
 
 ```sh
 sh tests/ui/run.sh
@@ -38,6 +38,4 @@ After editing an action reference, run `gh actions-lock` and commit the generate
 
 ## Versions
 
-Use `X.Y.Z-snapshot.N` for distributed development builds and tag stable releases as `vX.Y.Z`. Update the workspace version and lockfile together. Increment `CFBundleVersion` in the macOS Info.plist for each distributed build. Within a Windows Installer series, snapshots use their sequence number as the third numeric field and stable uses 65535. Advance the series for the next release.
-
-The project skills for [Rust](.agents/skills/rust-best-practices/SKILL.md) and [GPUI actions](.agents/skills/gpui-action/SKILL.md) are installed with GitHub CLI. [Packaging and platform checks](docs/testing.md)
+Use `X.Y.Z-snapshot.N` for distributed development builds and tag stable releases as `vX.Y.Z`. Set the version in the mixer and engine manifests and in `platform/state.blood`. Check that `python3 installer/distribution.py` reports the intended version. Increment `CFBundleVersion` in the macOS Info.plist for each distributed build. Within a Windows Installer series, snapshots use their sequence number as the third numeric field and stable uses 65535. Advance the series for the next release.

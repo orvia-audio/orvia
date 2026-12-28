@@ -1,0 +1,186 @@
+namespace desktop
+pub const VERSION: str = "0.1.6"
+pub const CHOOSE_OUTPUT: str = "Choose a virtual output in microphone settings"
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    input: Option<str> = .None
+    output: Option<str> = .None
+    receiver: Option<str> = .None
+    monitor: Option<str> = .None
+    monitor_enabled: bool = false
+    language: str = "system"
+    check_updates_automatically: bool = true
+    mixing: str = "stereo"
+    suppress_noise: bool = true
+    noise_method: str = "deepfilternet3"
+    deep_filter_limit_db: u16 = 100
+    gain_percent: u16 = 100
+    low_cut_hz: u16 = 0
+    compressor_ratio: u16 = 1
+}
+
+pub fn Settings.normalize(mut s: Settings) -> bool {
+    if s.mixing == "left" || s.mixing == "right" { s.mixing = "average" }
+    if s.noise_method == "spectral" { s.noise_method = "webrtc" }
+    (s.mixing == "average" || s.mixing == "stereo") &&
+    (s.noise_method == "deepfilternet3" || s.noise_method == "rnnoise" || s.noise_method == "webrtc") &&
+    (s.language == "system" || s.language == "japanese" || s.language == "english")
+}
+
+pub fn settings_from(source: str) -> Option<Settings> {
+    let s = try { std.json.decode<Settings>(source)? } catch { std.json.Bad { .. } => return .None }
+    if !s.normalize() { return .None }
+    .Some(move s)
+}
+
+pub fn Settings.tone(s: Settings) -> mix.Tone {
+    mix.Tone { gain_percent: s.gain_percent, low_cut_hz: s.low_cut_hz, compressor_ratio: s.compressor_ratio }.bounded()
+}
+
+pub fn Settings.set_tone(mut s: Settings, tone: mix.Tone) {
+    let t = tone.bounded()
+    s.gain_percent = t.gain_percent
+    s.low_cut_hz = t.low_cut_hz
+    s.compressor_ratio = t.compressor_ratio
+}
+
+pub fn Settings.method(s: Settings) -> mix.Method {
+    if !s.suppress_noise { .Off }
+    else if s.noise_method == "webrtc" { .WebRtc }
+    else if s.noise_method == "rnnoise" { .RnNoise }
+    else { .DeepFilterNet3 }
+}
+
+pub fn Settings.controls(s: Settings) -> mix.Controls {
+    mix.Controls { method: s.method(), average: s.mixing == "average", tone: s.tone(),
+                   limit_db: std.num.min(s.deep_filter_limit_db,100) }
+}
+
+pub fn Settings.same_route(a: Settings, b: Settings) -> bool {
+    a.input == b.input && a.output == b.output
+}
+
+pub fn Settings.same_mix(a: Settings, b: Settings) -> bool {
+    a.same_route(b) && a.receiver == b.receiver && a.mixing == b.mixing &&
+    a.tone() == b.tone() && a.method() == b.method() &&
+    (!(a.method() is .DeepFilterNet3) || a.deep_filter_limit_db == b.deep_filter_limit_db)
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Stamp { secs_since_epoch: u64 = 0, nanos_since_epoch: u32 = 0 }
+
+pub fn Stamp.from_ns(ns: u64) -> Stamp {
+    Stamp { secs_since_epoch: ns/1000000000, nanos_since_epoch: (ns%1000000000).to_u32() }
+}
+
+pub fn Stamp.ns(t: Stamp) -> u64 {
+    if t.nanos_since_epoch >= 1000000000 || t.secs_since_epoch >= u64.MAX/1000000000 { return 0 }
+    t.secs_since_epoch*1000000000+t.nanos_since_epoch.to_u64()
+}
+
+pub fn Stamp.recent(t: Stamp, now: u64, ms: u64) -> bool {
+    let value = t.ns()
+    value != 0 && value <= now && now-value < ms*1000000
+}
+
+@derive(std.Json)
+pub struct Audition {
+    started: Stamp
+    refreshed: Stamp
+    baseline: Settings
+    @std.Json(omit_empty: true) limit_db: Option<u16> = .None
+    @std.Json(omit_empty: true) tone: Option<mix.Tone> = .None
+}
+
+pub fn Audition.active(a: Audition, s: Settings, now: u64) -> bool {
+    if a.started.ns() == 0 || a.refreshed.ns() < a.started.ns() ||
+       !a.refreshed.recent(now,14000) || !a.baseline.same_mix(s) { return false }
+    match (a.limit_db,a.tone) {
+        (.Some(db),.None) => db <= 100 && s.method() is .DeepFilterNet3
+        (.None,.Some(t)) => t == mix.Tone {} && s.gain_percent > 0
+        _ => false
+    }
+}
+
+pub fn Audition.apply(a: Audition, mut s: Settings) {
+    if a.limit_db is .Some(db) { s.deep_filter_limit_db = db }
+    if a.tone is .Some(t) { s.set_tone(t) }
+}
+
+@derive(Eq, std.Json)
+pub struct Signal {
+    peaks: Vec<Vec<u8>> = []
+    attenuation_db: Option<f32> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Status {
+    window_observers: bool = false
+    signal: Signal = Signal {}
+    @std.Json(omit_empty: true) spectrum: Option<mix.Spectrum> = .None
+    monitoring: bool = false
+    monitor_error: Option<str> = .None
+    @std.Json(omit_empty: true) audition: Option<Stamp> = .None
+    observed: Stamp
+    version: str = VERSION
+    message: str = ""
+    peak: f32 = 0.0
+    missing_frames: u64 = 0
+    dropped_frames: u64 = 0
+}
+
+@derive(Eq)
+pub enum Event {
+    Started(str)
+    Stopped
+    Streaming(str)
+    Reconnecting
+    RouteError(str)
+    Noise(Option<str>)
+    Monitoring(bool)
+    MonitorError(str)
+    Unknown
+}
+
+@derive(std.Json, Eq)
+pub struct Entry { timestamp: str, @std.Json(raw: true) event: str }
+
+// Existing histories use externally tagged values. Keep unknown entries intact
+// when an older process appends an event written by a newer one.
+pub fn Event.wire(e: Event) -> str {
+    match e {
+        .Started(s) => "{\"started\":${std.json.encode<str>(s)}}"
+        .Stopped => "\"stopped\""
+        .Streaming(s) => "{\"streaming\":${std.json.encode<str>(s)}}"
+        .Reconnecting => "\"reconnecting\""
+        .RouteError(s) => "{\"route_error\":${std.json.encode<str>(s)}}"
+        .Noise(s) => "{\"noise\":${std.json.encode<Option<str>>(s)}}"
+        .Monitoring(on) => "{\"monitoring\":$on}"
+        .MonitorError(s) => "{\"monitor_error\":${std.json.encode<str>(s)}}"
+        .Unknown => "\"unknown\""
+    }
+}
+
+@derive(std.Json)
+struct Payload {
+    started: Option<str> = .None
+    streaming: Option<str> = .None
+    route_error: Option<str> = .None
+    noise: Option<str> = .None
+    monitoring: Option<bool> = .None
+    monitor_error: Option<str> = .None
+}
+
+pub fn Entry.kind(e: Entry) -> Event {
+    if e.event == "\"stopped\"" { return .Stopped }
+    if e.event == "\"reconnecting\"" { return .Reconnecting }
+    let p = try { std.json.decode<Payload>(e.event)? } catch { std.json.Bad { .. } => return .Unknown }
+    if p.started is .Some(s) { return .Started(s.clone()) }
+    if p.streaming is .Some(s) { return .Streaming(s.clone()) }
+    if p.route_error is .Some(s) { return .RouteError(s.clone()) }
+    if p.monitoring is .Some(v) { return .Monitoring(v) }
+    if p.monitor_error is .Some(s) { return .MonitorError(s.clone()) }
+    if e.event.contains("\"noise\"") { return .Noise(p.noise.clone()) }
+    .Unknown
+}

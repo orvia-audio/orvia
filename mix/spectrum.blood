@@ -1,0 +1,107 @@
+namespace mix
+
+pub const WINDOW: u64 = 8192
+const BIN_HZ: f32 = 48000.0/8192.0
+const LAST_BIN: u64 = 3414
+
+@derive(std.Json, Eq)
+pub struct Spectrum {
+    bands: Vec<u8> = Vec.filled(72,0)
+    peak_hz: Option<u16> = .None
+}
+
+pub fn frequency(position: f32) -> f32 { 20.0*1000.0f32.pow(position.clamp(0.0,1.0)) }
+
+pub struct Analyzer {
+    plan: Fourier = Fourier.new(WINDOW)
+    hann: Vec<f32>
+    samples: Vec<f32> = Vec.filled(WINDOW,0.0)
+    bins: Vec<Complex> = Vec.filled(4097,Complex {})
+    powers: Vec<f32> = Vec.filled(3416,0.0)
+}
+
+pub fn Analyzer.new() -> Analyzer {
+    let hann = Vec.with_capacity<f32>(WINDOW)
+    for i in 0..WINDOW {
+        hann.push((0.5-0.5*(f64.TAU*i.to_f64()/WINDOW.to_f64()).cos()).to_f32())
+    }
+    Analyzer { hann }
+}
+
+// Combine the channels' powers, never the signed samples. This keeps
+// opposite-polarity channels and single-sided microphones visible.
+pub fn Analyzer.measure(mut a: Analyzer, frames: [f32]) -> Spectrum {
+    assert frames.len() == WINDOW*2
+    let left = false
+    let right = false
+    let split = false
+    for i in 0..WINDOW {
+        left = left || frames[2*i] != 0.0
+        right = right || frames[2*i+1] != 0.0
+        split = split || frames[2*i] != frames[2*i+1]
+    }
+    let result = Spectrum {}
+    if !left && !right { return result }
+    for ch in 0..2 {
+        if (ch == 0 && !left) || (ch == 1 && (!right || !split)) { continue }
+        for i in 0..WINDOW { a.samples[i] = frames[2*i+ch]*a.hann[i] }
+        a.plan.forward(a.samples.view_of(),mut a.bins.slice_mut(0,WINDOW/2+1),4.0/WINDOW.to_f32())
+        for i in 0..LAST_BIN+2 {
+            let value = a.bins[i].power()
+            a.powers[i] = if ch == 1 && left { value.max(a.powers[i]) } else { value }
+        }
+    }
+    for band in 0..72 {
+        let start = (frequency(band.to_f32()/72.0)/BIN_HZ).ceil().to_u64()
+        let end = (frequency((band+1).to_f32()/72.0)/BIN_HZ).ceil().to_u64()
+        let mid = frequency((band.to_f32()+0.5)/72.0)/BIN_HZ
+        let k = mid.to_u64()
+        let value = a.powers[k]+(mid-k.to_f32())*(a.powers[k+1]-a.powers[k])
+        for i in start..end { value = value.max(a.powers[i]) }
+        result.bands[band] = (80.0+10.0*value.max(1e-12).log10()).round().clamp(0.0,80.0).to_u8()
+    }
+    let strongest = 1e-8f32
+    for k in 3..=LAST_BIN {
+        let l = a.powers[k-1]
+        let v = a.powers[k]
+        let r = a.powers[k+1]
+        if v <= strongest || v < l || v <= r { continue }
+        let x = l.max(1.1754944e-38).ln()
+        let y = v.ln()
+        let z = r.max(1.1754944e-38).ln()
+        let offset = if x+z < 2.0*y { (0.5*(x-z)/(x+z-2.0*y)).clamp(-0.5,0.5) } else { 0.0 }
+        let hz = ((k.to_f32()+offset)*BIN_HZ).round()
+        if hz >= 20.0 && hz <= 20000.0 {
+            result.peak_hz = .Some(hz.to_u16())
+            strongest = v
+        }
+    }
+    result
+}
+
+test "spectrum interpolates the endpoints, a half bin, and either or both channels" {
+    let a = Analyzer.new()
+    let input = Vec.filled(2*WINDOW,0.0f32)
+    let tones: [f32; 7] = [20.0,50.0,60.0,440.0,150.5*BIN_HZ,16000.0,20000.0]
+    for hz in tones {
+        for i in 0..WINDOW {
+            let v = 0.5*(f64.TAU*hz.to_f64()*i.to_f64()/48000.0).sin().to_f32()
+            input[2*i] = if hz == 50.0 { 0.0 } else { v }
+            input[2*i+1] = if hz == 60.0 { 0.0 } else if hz == 440.0 { -v } else { v }
+        }
+        let s = a.measure(input.view_of())
+        assert ((s.peak_hz ?? 0).to_f32()-hz.round()).abs() <= 1.0
+        if hz > 20.0 && hz < 20000.0 {
+            let level = s.bands[((hz/20.0).log10()*24.0).to_u64()]
+            assert level >= 72 && level <= 74
+        }
+    }
+}
+
+test "silence and constant offset have no audible spectrum" {
+    let a = Analyzer.new()
+    for v in [0.0f32,0.8f32] {
+        let input = Vec.filled(WINDOW*2,v)
+        assert a.measure(input.view_of()) == Spectrum {}
+    }
+}

@@ -1,0 +1,251 @@
+namespace mix
+
+// WebRTC high suppression at 16 kHz, with the two upper bands handled by
+// the analysis/synthesis bank. Approximations follow the trained thresholds.
+const LOG_BAND: [f32; 129] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 1.609438, 1.791759, 1.945910, 2.079442, 2.197225, 2.3025851, 2.397895,
+    2.484907, 2.564949, 2.639057, 2.708050, 2.772589, 2.833213, 2.890372, 2.944439, 2.995732,
+    3.044522, 3.091043, 3.135494, 3.178054, 3.218876, 3.258097, 3.295837, 3.332205, 3.367296,
+    3.401197, 3.433987, 3.465736, 3.496507, 3.526361, 3.555348, 3.583519, 3.610918, 3.637586,
+    3.663562, 3.688879, 3.713572, 3.737669, 3.761200, 3.784190, 3.806663, 3.828641, 3.850147,
+    3.871201, 3.891820, 3.912023, 3.931826, 3.951244, 3.970292, 3.988984, 4.007333, 4.025352,
+    4.043051, 4.060443, 4.077538, 4.094345, 4.110874, 4.127134, 4.143135, 4.158883, 4.174387,
+    4.189655, 4.204693, 4.219508, 4.234107, 4.248495, 4.262680, 4.276666, 4.290460, 4.304065,
+    4.317488, 4.330733, 4.343805, 4.356709, 4.369448, 4.382027, 4.394449, 4.406719, 4.418841,
+    4.430817, 4.442651, 4.454347, 4.465908, 4.477337, 4.488636, 4.499810, 4.510859, 4.521789,
+    4.532599, 4.543295, 4.553877, 4.564348, 4.574711, 4.584968, 4.595119, 4.605170, 4.615121,
+    4.624973, 4.634729, 4.644391, 4.653960, 4.663439, 4.672829, 4.682131, 4.691348, 4.700480,
+    4.709530, 4.718499, 4.727388, 4.736198, 4.744932, 4.753591, 4.762174, 4.770685, 4.779124,
+    4.787492, 4.795791, 4.804021, 4.812184, 4.820282, 4.828314, 4.836282, 4.844187, 4.852030,
+]
+const MEAN129: f32 = 1.0/129.0
+
+fn ns_log2(x: f32) -> f32 { x.to_bits().to_f32()*1.1920929e-7 - 126.942695 }
+fn ns_log(x: f32) -> f32 { ns_log2(x)*0.69314718056 }
+fn ns_exp(x: f32) -> f32 { (x*0.43429448190*ns_log2(10.0)).exp2() }
+
+@derive(Copy)
+struct Quantiles {
+    density: [f32; 387] = [0.3; 387]
+    logs: [f32; 387] = [8.0; 387]
+    quantile: [f32; 129] = [0.0; 129]
+    count: [u32; 3] = [66,133,200]
+    updates: u32 = 1
+}
+
+fn Quantiles.update(mut q: Quantiles, signal: [f32]) {
+    let selected = 387u64
+    let logs = [0.0f32; 129]
+    for i in 0..129 { logs[i] = ns_log(signal[i]) }
+    for s in 0..3 {
+        let factor = 1.0/(q.count[s].to_f32()+1.0)
+        for i in 0..129 {
+            let j = s*129+i
+            let step = (40.0/q.density[j].max(1.0))*factor
+            if logs[i] > q.logs[j] { q.logs[j] += 0.25*step }
+            else { q.logs[j] -= 0.75*step }
+            if (logs[i]-q.logs[j]).abs() < 0.01 {
+                q.density[j] = (q.count[s].to_f32()*q.density[j]+50.0)*factor
+            }
+        }
+        if q.count[s] >= 200 {
+            q.count[s] = 0
+            if q.updates >= 200 { selected = s*129 }
+        }
+        q.count[s] += 1
+    }
+    if q.updates < 200 { selected = 258; q.updates += 1 }
+    if selected < 387 {
+        for i in 0..129 { q.quantile[i] = ns_exp(q.logs[selected+i]) }
+    }
+}
+
+@derive(Copy)
+struct NoiseEstimate {
+    white: f32 = 0.0
+    pink: f32 = 0.0
+    exponent: f32 = 0.0
+    parametric: [f32; 129] = [0.0; 129]
+    noise: [f32; 129] = [0.0; 129]
+    conservative: [f32; 129] = [0.0; 129]
+    quantiles: Quantiles = Quantiles {}
+}
+
+// The first 50 blocks blend the order statistic with white and pink noise
+// estimates. Thereafter only the periodically refreshed quantile is needed.
+fn NoiseEstimate.estimate(mut e: NoiseEstimate, frame: i64, signal: [f32], sum: f32) {
+    e.quantiles.update(signal)
+    e.noise = e.quantiles.quantile
+    if frame >= 50 { return }
+    let sx = 0.0f32
+    let sy = 0.0f32
+    let xx = 0.0f32
+    let xy = 0.0f32
+    for i in 5..129 {
+        let x = LOG_BAND[i]
+        let y = ns_log(signal[i])
+        sx += x
+        sy += y
+        xx += x*x
+        xy += x*y
+    }
+    e.white += sum*MEAN129*1.1
+    let denom = xx*124.0-sx*sx
+    e.pink += ((xx*sy-sx*xy)/denom).max(0.0)
+    e.exponent += ((sx*sy-124.0*xy)/denom).clamp(0.0,1.0)
+    let n = frame.to_f32()
+    let inv = 1.0/(n+1.0)
+    let scale = ns_exp(e.pink*inv)*(n+1.0)
+    let slope = e.exponent*inv
+    for i in 0..129 {
+        let band = i.to_f32().max(5.0)
+        e.parametric[i] = if e.exponent == 0.0 { e.white } else { scale/(slope*ns_log2(band)).exp2() }
+        e.noise[i] = (e.noise[i]*n+e.parametric[i]*(50.0-n)*inv)*(1.0/50.0)
+    }
+}
+
+fn NoiseEstimate.refine(mut e: NoiseEstimate, signal: [f32], previous: [f32], probability: [f32]) {
+    let gamma = 0.9f32
+    for i in 0..129 {
+        let p = probability[i]
+        let x = (1.0-p)*signal[i]+p*previous[i]
+        let update = gamma*previous[i]+(1.0-gamma)*x
+        gamma = if p > 0.2 { 0.99 } else { 0.9 }
+        if p < 0.2 { e.conservative[i] += 0.05*(signal[i]-e.conservative[i]) }
+        e.noise[i] = update.min(gamma*previous[i]+(1.0-gamma)*x)
+    }
+}
+
+@derive(Copy)
+struct Thresholds {
+    lrt: f32 = 0.5, flat: f32 = 0.5, diff: f32 = 0.5
+    lrt_weight: f32 = 1.0, flat_weight: f32 = 0.0, diff_weight: f32 = 0.0
+}
+
+@derive(Copy)
+struct Histogram {
+    bins: [u16; 1000] = [0; 1000]
+}
+
+fn Histogram.add(mut h: Histogram, x: f32, scale: f32) {
+    let i = (x*scale).to_u64()
+    if x >= 0.0 && i < 1000 { h.bins[i] += 1 }
+}
+
+fn Histogram.mode(h: Histogram, width: f32) -> (f32,u16) {
+    let first = 0u16
+    let second = 0u16
+    let x = 0.0f32
+    let y = 0.0f32
+    for i in 0..1000 {
+        let count = h.bins[i]
+        let center = (i.to_f32()+0.5)*width
+        if count > first {
+            second = first; y = x
+            first = count; x = center
+        } else if count > second { second = count; y = center }
+    }
+    if (x-y).abs() < 2.0*width && second*2 > first { return ((x+y)*0.5,first+second) }
+    (x,first)
+}
+
+fn Thresholds.learn(mut t: Thresholds, lrt: Histogram, flat: Histogram, diff: Histogram) {
+    let mean = 0.0f32
+    let sum = 0.0f32
+    let square = 0.0f32
+    let n = 0.0f32
+    for i in 0..1000 {
+        let center = (i.to_f32()+0.5)*0.1
+        let count = lrt.bins[i].to_f32()
+        if i < 10 { mean += count*center; n += count }
+        sum += count*center
+        square += count*center*center
+    }
+    if n > 0.0 { mean /= n }
+    let stable = square*0.002 - mean*(sum*0.002) < 0.05
+    t.lrt = if stable { 1.0 } else { (1.2*mean).clamp(0.2,1.0) }
+    let (x,a) = flat.mode(0.05)
+    let (y,b) = diff.mode(0.1)
+    let use_flat = a >= 150 && x >= 0.6
+    let use_diff = b >= 150 && !stable
+    t.diff = (1.2*y).clamp(0.16,1.0)
+    let count = 1.0f32
+    if use_flat { count += 1.0; t.flat = (0.9*x).clamp(0.1,0.95) }
+    if use_diff { count += 1.0 }
+    t.lrt_weight = 1.0/count
+    t.flat_weight = if use_flat { t.lrt_weight } else { 0.0 }
+    t.diff_weight = if use_diff { t.lrt_weight } else { 0.0 }
+}
+
+@derive(Copy)
+struct Speech {
+    mean_energy: f32 = 0.0, sum_energy: f32 = 0.0
+    lrt: f32 = 0.5, flat: f32 = 0.5, diff: f32 = 0.5
+    average: [f32; 129] = [0.5; 129]
+    lrt_hist: Histogram = Histogram {}
+    flat_hist: Histogram = Histogram {}
+    diff_hist: Histogram = Histogram {}
+    thresholds: Thresholds = Thresholds {}
+    prior: f32 = 0.5
+    probability: [f32; 129] = [0.0; 129]
+}
+
+fn Speech.observe(mut s: Speech, frame: i64, signal: [f32], sum: f32, noise: [f32], energy: f32) {
+    if frame < 200 { s.mean_energy = (s.mean_energy*frame.to_f32()+energy)/(frame.to_f32()+1.0) }
+    let logs = 0.0f32
+    for i in 1..129 { logs += ns_log(signal[i]) }
+    let spectral = ns_exp(logs*MEAN129)/((sum-signal[0])*MEAN129)
+    s.flat += 0.3*(spectral-s.flat)
+    let floor = 0.0f32
+    for v in noise { floor += v }
+    floor *= MEAN129
+    let mean = sum*MEAN129
+    let xx = 0.0f32
+    let yy = 0.0f32
+    let xy = 0.0f32
+    for i in 0..129 {
+        let x = signal[i]-mean
+        let y = noise[i]-floor
+        xx += x*x
+        yy += y*y
+        xy += x*y
+    }
+    xy *= MEAN129
+    let diff = (xx*MEAN129-xy*xy/(yy*MEAN129+0.0001))/(s.mean_energy+0.0001)
+    s.diff += 0.3*(diff-s.diff)
+    s.sum_energy += energy
+    if frame%500 == 499 {
+        s.thresholds.learn(s.lrt_hist, s.flat_hist, s.diff_hist)
+        s.lrt_hist = Histogram {}
+        s.flat_hist = Histogram {}
+        s.diff_hist = Histogram {}
+        s.mean_energy = 0.5*(s.sum_energy/500.0+s.mean_energy)
+        s.sum_energy = 0.0
+    } else {
+        s.lrt_hist.add(s.lrt,10.0)
+        s.flat_hist.add(s.flat,20.0)
+        s.diff_hist.add(s.diff,10.0)
+    }
+}
+
+fn indicator(x: f32) -> f32 {
+    let width = if x < 0.0 { 8.0f32 } else { 4.0f32 }
+    0.5*((width*x).tanh()+1.0)
+}
+
+fn Speech.estimate(mut s: Speech, prior: [f32], post: [f32]) {
+    let total = 0.0f32
+    for i in 0..129 {
+        let v = 2.0*prior[i]
+        let bessel = (post[i]+1.0)*(v/(1.0+v+0.0001))
+        s.average[i] += 0.5*(bessel-ns_log(1.0+v)-s.average[i])
+        total += s.average[i]
+    }
+    s.lrt = total*MEAN129
+    let t = s.thresholds
+    let target = t.lrt_weight*indicator(s.lrt-t.lrt) + t.flat_weight*indicator(t.flat-s.flat)
+        + t.diff_weight*indicator(s.diff-t.diff)
+    s.prior = (s.prior + 0.1*(target-s.prior)).clamp(0.01,1.0)
+    let odds = (1.0-s.prior)/(s.prior+0.0001)
+    for i in 0..129 { s.probability[i] = 1.0/(1.0+odds*ns_exp(-s.average[i])) }
+}

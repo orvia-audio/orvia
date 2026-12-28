@@ -1,0 +1,139 @@
+namespace orvia
+
+fn Slider.label(which: Slider, s: Panel) -> str {
+    match which {
+        .Limit => s.t("Suppression limit","抑制の上限")
+        .LowCut => s.t("Low cut","ローカット")
+        .Gain => s.t("Gain","ゲイン")
+        .Ratio => s.t("Compressor","コンプレッサー")
+    }
+}
+
+fn Slider.display(which: Slider, s: Panel, value: u16) -> str {
+    match which {
+        .Limit => if value == 100 { s.t("Unlimited","上限なし") } else { "$value dB" }
+        .LowCut => if value == 0 { s.t("Off","オフ") } else { "$value Hz" }
+        .Gain => "$value%"
+        .Ratio => if value == 0 { s.t("Off","オフ") } else { "${value+1}:1" }
+    }
+}
+
+@derive(Copy)
+struct Edit { which: Slider, value: u16 }
+
+fn Panel.current(s: Panel, which: Slider) -> u16 {
+    if s.drag is .Some(edit) && edit.which == which { return edit.value }
+    which.value(s.prefs)
+}
+
+// A drag can generate hundreds of events per second. Keep painting at the
+// display rate but merge only the latest value with the settings on disk.
+fn Panel.flush(mut s: Panel, final_edit: bool = true) needs { std.sys.Fs } {
+    let .Some(edit) = s.drag else { return }
+    s.next_write = std.perf.now_ns()+100000000
+    let result = desktop.update(s.dir) { mut p =>
+        edit.which.set(mut p,edit.value)
+        true
+    }
+    // An editor may be replacing settings.json mid-drag. Keep the pending
+    // value visible and retry on release, while leaving invalid data alone.
+    if final_edit || result is .Some(_) { s.drag = .None }
+    else { s.next_write = u64.MAX }
+    s.saved(move result)
+}
+
+fn slider_position(which: Slider, x: f32, width: f32) -> u16 {
+    let f = ((x-9.0)/(width-18.0).max(1.0)).clamp(0.0,1.0)
+    (which.max().to_f32()*f).round().to_u16()
+}
+
+fn slider(s: Panel, mut v: ui.View<Msg>, which: Slider, width: f32) {
+    let max = which.max()
+    let value = s.current(which)
+    let x = 9.0+(width-18.0)*value.to_f32()/max.to_f32()
+    let inc = Msg.Slide { which, value: std.num.min(value+1,max) }
+    v.stack("slider",ui.Box.fixed(width,27.0)) { mut b =>
+        let st = b.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0,0u8) })
+        let label = which.label(s)
+        b.button_box("action",label,.Fill,.Fill,st,inc)
+        b.describe_range(value.to_f32(),0.0,max.to_f32(),true,true)
+        b.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel { return .Some(.EndDrag) }
+            let val = slider_position(which,ev.x-ev.rect.x,ev.rect.w)
+            .Some(.Drag { which, value: val, done: ev.kind is .End })
+        })
+        for step in [1u16,10u16] {
+            let mods = ui.Mods { shift: step == 10 }
+            let less = Msg.Slide { which, value: if value > step { value-step } else { 0 } }
+            let more = Msg.Slide { which, value: std.num.min(value+step,max) }
+            b.on_key(.Left,mods,less)
+            b.on_key(.Down,mods,less)
+            b.on_key(.Right,mods,more)
+            b.on_key(.Up,mods,more)
+            if step == 10 {
+                b.on_key(.PageDown,ui.Mods {},less)
+                b.on_key(.PageUp,ui.Mods {},more)
+            }
+        }
+        b.on_key(.Home,ui.Mods {},.Slide { which, value: 0 })
+        b.on_key(.End,ui.Mods {},.Slide { which, value: max })
+        b.col("track",ui.Box.fill()) { mut track =>
+            track.decorative()
+            track.canvas("bar",ui.Size { w: width, h: 27.0 }) { mut c, _ =>
+                let start = point(9.0,13.5,1.0)
+                c.line(start,point(width-9.0,13.5,1.0),ui.canvas.StrokeStyle { ink: rgb(BORDER), width: 4.0 })
+                c.line(start,point(x,13.5,1.0),ui.canvas.StrokeStyle { ink: rgb(ACCENT), width: 4.0 })
+                if which is .Gain {
+                    c.line(point(width*0.5,9.5,1.0),point(width*0.5,17.5,1.0),ui.canvas.StrokeStyle { ink: rgb(MUTED), width: 1.0 })
+                }
+                ring(mut c,ui.canvas.StrokeStyle { ink: rgb(0x9d4029), width: 8.5 },1.0,x,13.5,3.9)
+            }
+        }
+    }
+}
+
+fn tone_sliders(s: Panel, mut v: ui.View<Msg>, width: f32) {
+    v.col("controls",ui.Box.col(4.0)) { mut b =>
+        for which in [Slider.LowCut,Slider.Gain,Slider.Ratio] {
+            b.row("$which",line(27.0)) { mut r =>
+                let label = which.label(s)
+                let st = font(mut r,14.0,INK,label)
+                r.text_box("label",label,.Fixed(110.0),.Hug,st)
+                slider(s,mut r,which,width-181.0)
+                r.row("value",ui.Box { w: .Fixed(55.0), justify: .End }) { mut n =>
+                    text(mut n,"setting",which.display(s,s.current(which)),14.0,INK)
+                }
+            }
+        }
+    }
+}
+
+test "map pointer positions to whole steps including clamped edges" {
+    assert slider_position(.Limit,-5.0,118.0) == 0
+    assert slider_position(.Limit,109.0,118.0) == 100
+    assert slider_position(.Gain,59.0,118.0) == 100
+    assert slider_position(.Ratio,60.0,118.0) == 2
+    assert slider_position(.LowCut,999.0,118.0) == 150
+}
+
+test "retry a failed drag save on release and preserve concurrent changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp","orvia_slider")?
+        let path = "$dir/settings.json"
+        defer {
+            let _ = desktop.remove(path)
+            let _ = desktop.remove("$dir/settings.lock")
+            let _ = try std.os.rmdir(dir)
+        }
+        let panel = Panel { dir: dir.clone(), drag: .Some(Edit { which: .LowCut, value: 40 }) }
+        assert desktop.atomic(path,"invalid")
+        panel.flush(false)
+        assert panel.current(.LowCut) == 40 && panel.prefs.low_cut_hz == 0
+        assert panel.error != "" && desktop.read(path) == "invalid"
+        assert desktop.atomic(path,"{\"gain_percent\":35,\"monitor_enabled\":true}")
+        panel.flush()
+        assert panel.error == "" && panel.drag is .None
+        let .Some(saved) = desktop.load(dir) else { assert false; return }
+        assert saved.low_cut_hz == 40 && saved.gain_percent == 35 && saved.monitor_enabled
+    }
+}

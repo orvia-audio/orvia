@@ -1,0 +1,244 @@
+namespace orvia
+
+@derive(Copy, Eq, Show)
+enum Page { Mixer, Devices, Mic, Preferences }
+@derive(Copy, Eq, Show)
+enum Side { Microphone, Cable, Receiver, Monitor, Source, Speaker }
+@derive(Copy, Eq, Show)
+enum Slider { Limit, LowCut, Gain, Ratio }
+@derive(Copy, Eq, Show)
+enum Language { System, English, Japanese }
+@derive(Copy, Eq, Show)
+enum Msg {
+    Go(Page)
+    Graph(bool)
+    Inspect(u64)
+    Leave
+    Suppress(mix.Method)
+    Mono(bool)
+    Slide { which: Slider, value: u16 }
+    Drag { which: Slider, value: u16, done: bool }
+    EndDrag
+    Monitor
+    Language(Language)
+    AutoUpdate
+    Check
+    Releases
+    OpenLog
+    Restart
+    Choose { side: Side, anchor: ui.Id }
+    Cursor(u64)
+    Select(u64)
+    Close
+    Dismiss
+    Primary
+    Retake(ui.Id)
+    Adjust
+    Setup
+    Back
+    Continue
+    Apply
+    Play(bool)
+}
+
+struct Panel {
+    dir: str
+    prefs: desktop.Settings = desktop.Settings {}
+    system_ja: bool = false
+    page: Page = .Mixer
+    test_only: bool = false
+    version: str = desktop.VERSION
+    started: u64 = 0
+    restart: Restart = .Idle
+    updates: Updates = Updates {}
+    next_load: u64 = 0
+    status: Option<desktop.Status> = .None
+    devices: Vec<desktop.Device> = []
+    picker: Option<Side> = .None
+    anchor: ui.Id = ui.Id.none()
+    anchor_box: ui.Rect = ui.Rect.new(197.0,125.0,596.0,37.0)
+    cursor: u64 = 0
+    source: Option<str> = .None
+    speaker: Option<str> = .None
+    capture: Capture = Capture {}
+    receiver: Capture = Capture {}
+    guide: Guidance = Guidance {}
+    player: Player = Player {}
+    take: Clip = Clip {}
+    route: str = ""
+    engine_version: str = ""
+    spectrum: bool = false
+    band: Option<u64> = .None
+    pending: Vec<Msg> = []
+    error: str = ""
+    fixture: str = ""
+    drag: Option<Edit> = .None
+    next_write: u64 = 0
+    last_poll: u64 = 0
+    last_heartbeat: u64 = 0
+    observer: str = ""
+    graph_visible: bool = true
+}
+
+fn Panel.jp(s: Panel) -> bool {
+    s.prefs.language == "japanese" || (s.prefs.language == "system" && s.system_ja)
+}
+
+fn Panel.t(s: Panel, english: str, japanese: str) -> str {
+    if s.jp() { japanese.clone() } else { english.clone() }
+}
+
+fn Panel.streaming(s: Panel) -> bool {
+    s.status is .Some(status) && status.message.starts_with("Streaming")
+}
+
+fn Panel.title(s: Panel, page: Page) -> str {
+    match page {
+        .Mixer => s.t("Mixer","ミキサー")
+        .Devices => s.t("Devices","デバイス")
+        .Mic => s.t("Mic test","マイクテスト")
+        .Preferences => s.t("Preferences","設定")
+    }
+}
+
+fn Side.port(side: Side) -> desktop.Port {
+    match side {
+        .Microphone => .Input
+        .Cable => .Output
+        .Receiver | .Source => .Receiver
+        .Monitor | .Speaker => .Headphones
+    }
+}
+
+fn Slider.max(which: Slider) -> u16 {
+    match which { .Limit => 100, .Gain => 200, .LowCut => 150, .Ratio => 3 }
+}
+
+fn Slider.value(which: Slider, prefs: desktop.Settings) -> u16 {
+    let t = prefs.tone()
+    match which {
+        .Limit => std.num.min(prefs.deep_filter_limit_db,100)
+        .Gain => t.gain_percent
+        .LowCut => t.low_cut_hz
+        .Ratio => t.compressor_ratio-1
+    }
+}
+
+fn Slider.set(which: Slider, mut prefs: desktop.Settings, value: u16) {
+    let v = std.num.min(value,which.max())
+    match which {
+        .Limit => prefs.deep_filter_limit_db = v
+        .Gain => prefs.gain_percent = v
+        .LowCut => prefs.low_cut_hz = v
+        .Ratio => prefs.compressor_ratio = v+1
+    }
+}
+
+fn change(mut p: desktop.Settings, msg: Msg) -> bool {
+    match msg {
+        .Suppress(m) => {
+            p.suppress_noise = !(m is .Off)
+            if m is .DeepFilterNet3 { p.noise_method = "deepfilternet3" }
+            if m is .RnNoise { p.noise_method = "rnnoise" }
+            if m is .WebRtc { p.noise_method = "webrtc" }
+        }
+        .Mono(mono) => p.mixing = if mono { "average" } else { "stereo" }
+        .Slide { which, value } => which.set(mut p,value)
+        .Monitor => p.monitor_enabled = !p.monitor_enabled
+        .Language(lang) => p.language = match lang {
+            .System => "system", .English => "english", .Japanese => "japanese"
+        }
+        .AutoUpdate => p.check_updates_automatically = !p.check_updates_automatically
+        _ => return false
+    }
+    true
+}
+
+fn Panel.saved(mut s: Panel, move result: Option<desktop.Settings>) {
+    match move result {
+        .Some(prefs) => { s.prefs = move prefs; s.error = "" }
+        .None => s.error = s.t("Could not save settings","設定を保存できませんでした")
+    }
+}
+
+fn Panel.mic_devices(mut s: Panel) {
+    s.speaker = s.prefs.monitor.clone()
+    s.source = .None
+    let list = s.devices.view_of()
+    let .Ok(output) = try desktop.find(list,.Output,s.prefs.output) else { return }
+    if (try desktop.receiver(list,output,s.prefs.receiver)) is .Ok(device) {
+        s.source = .Some(device.id.clone())
+    }
+}
+
+fn Panel.action(mut s: Panel, msg: Msg) needs { std.sys.Fs, std.sys.Clock, desktop.Audio, desktop.Shell, Storage } {
+    if msg is .Drag { which, value, done } {
+        if s.drag is .Some(previous) && previous.which != which { s.flush() }
+        if s.current(which) != value { s.drag = .Some(Edit { which, value }) }
+        if done || std.perf.now_ns() >= s.next_write { s.flush(done) }
+        return
+    }
+    s.flush()
+    match msg {
+        .EndDrag => ()
+        .Go(page) => {
+            let changed = page != s.page || s.guide.active()
+            if changed { s.leave_audio() }
+            if page is .Devices | .Mic && changed { s.devices = desktop.devices() }
+            if page is .Mic && changed { s.open_test() }
+            s.page = page
+            s.updates.show = false
+            s.picker = .None
+            s.last_poll = 0
+        }
+        .Restart => s.restart_engine()
+        .Setup => s.open_guide(.Tone)
+        .Adjust => { s.open_guide(.Suppression); s.start_guide() }
+        .Back => { s.leave_audio(); s.page = .Mixer; s.picker = .None; s.error = "" }
+        .Continue => s.continue_guide()
+        .Apply => s.commit_guide()
+        .Play(choice) => s.play_choice(choice)
+        .Primary => s.primary()
+        .Retake(_) => s.begin_take()
+        .OpenLog => {
+            let path = "${s.dir}/engine-log.txt"
+            if !desktop.exists(path) { s.error = s.t("No engine log yet","エンジンログはまだありません") }
+            else if desktop.Shell.open(path) == 0 { s.error = s.t("Cannot open log file","ログファイルを開けません") }
+            else { s.error = "" }
+        }
+        .Releases => {
+            if desktop.Shell.open(desktop.RELEASES) == 0 { s.error = s.t("Cannot open releases","リリースを開けません") }
+        }
+        .Graph(spectrum) => { s.spectrum = spectrum; s.band = .None }
+        .Inspect(i) => s.band = .Some(i)
+        .Leave => s.band = .None
+        .Check => {
+            if !s.updates.checking() {
+                s.updates.show = true
+                s.updates.progress = .Requested
+            }
+        }
+        .Dismiss => {
+            if s.error != "" { s.error = "" } else { s.updates.show = false }
+        }
+        .Close => s.picker = .None
+        .Choose { side, anchor } => s.choose(side,anchor)
+        .Select(index) => s.pick(index)
+        .Cursor(i) => s.cursor = i
+        .Monitor if s.prefs.monitor is .None => s.choose(.Monitor,ui.Id.none())
+        _ => {
+            let result = desktop.update(s.dir) { mut p => change(mut p,msg) }
+            s.saved(move result)
+        }
+    }
+}
+
+fn on(mut s: Panel, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Retake(target) { cmds.focus(target) }
+    if msg is .Close | .Select(_) { cmds.focus(s.anchor) }
+    if msg is .Cursor(i) {
+        cmds.focus(ui.key("layout").child("picker").child("place").child("list").child("item-$i"))
+    }
+    s.pending.push(msg)
+    move cmds
+}

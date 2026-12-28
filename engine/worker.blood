@@ -1,0 +1,152 @@
+namespace engine
+
+@derive(Copy)
+struct Point { time: u64 = 0, levels: mix.Levels = mix.Levels {} }
+
+@derive(Copy)
+struct History {
+    points: [Point; 200] = [Point {}; 200]
+    count: u64 = 0
+    next: u64 = 0
+    high: f32 = 0.0
+}
+
+fn History.add(mut h: History, levels: mix.Levels, time: u64) {
+    h.points[h.next] = Point { time, levels }
+    h.next = (h.next+1)%200
+    h.count = std.num.min(h.count+1,200)
+    h.high = h.high.max(levels.output)
+}
+
+fn decibels(x: f32) -> u8 {
+    (60.0+20.0*x.max(0.001).log10()).round().clamp(0.0,60.0).to_u8()
+}
+
+fn History.signal(h: History, now: u64) -> desktop.Signal {
+    let peaks = Vec.with_capacity<Vec<u8>>(h.count)
+    let before = 0.0f32
+    let after = 0.0f32
+    for i in 0..h.count {
+        let point = h.points[(h.next+200-h.count+i)%200]
+        if now > point.time+2000000000 { continue }
+        let levels = point.levels
+        peaks.push([decibels(levels.before.peak),decibels(levels.after.peak)])
+        if h.count-i <= 50 {
+            before += levels.before.power
+            after += levels.after.power
+        }
+    }
+    let count = std.num.min(peaks.len(),50).to_f32()
+    let attenuation_db: Option<f32> = if count > 0.0 && before > 1e-8*count {
+        .Some(10.0*(before/after.max(1e-12*count)).log10())
+    } else { .None }
+    desktop.Signal { peaks, attenuation_db }
+}
+
+@derive(Copy)
+struct Request {
+    controls: mix.Controls
+    meters: bool = false
+    spectrum: bool = false
+    stop: bool = false
+}
+
+struct Exchange {
+    request: Request
+    applied: Option<mix.Controls> = .None
+    history: History = History {}
+    samples: Vec<f32> = []
+    filled: u64 = 0
+    start: u64 = 0
+}
+
+// The two device callbacks never take this lock. The processing worker
+// holds it only to read settings and deposit the latest display samples.
+fn Exchange.accept(mut e: Exchange, request: Request, samples: [f32], levels: mix.Levels, stamp: u64) {
+    e.applied = .Some(request.controls)
+    if request.meters && e.request.meters { e.history.add(levels,stamp) }
+    if request.spectrum && e.request.spectrum && e.filled < e.samples.len() {
+        if e.filled == 0 { e.start = stamp }
+        let n = std.num.min(samples.len(),e.samples.len()-e.filled)
+        for i in 0..n { e.samples[e.filled+i] = samples[i] }
+        e.filled += n
+    }
+}
+
+struct Snapshot {
+    history: History
+    applied: bool
+    window: Vec<f32> = []
+    start: u64 = 0
+}
+
+fn Exchange.snapshot(mut e: Exchange, next: Request) -> Snapshot {
+    let result = Snapshot { history: e.history, applied: e.applied == Option.Some(next.controls) }
+    e.request = next
+    e.history.high = 0.0
+    if !next.meters { e.history = History {} }
+    if !next.spectrum {
+        e.samples = []
+        e.filled = 0
+    } else {
+        if e.filled == mix.WINDOW*2 {
+            result.start = e.start
+            result.window = move e.samples
+            e.samples = []
+            e.filled = 0
+        }
+        if e.samples.len() == 0 { e.samples = Vec.filled(mix.WINDOW*2,0.0) }
+    }
+    result
+}
+
+fn process(input: u64, output: u64, shared: std.sync.Mutex<Exchange>) needs { desktop.Audio, mix.Kernels } {
+    let current = shared.with { mut e => e.request.controls }
+    let processor = mix.Processor.new(current)
+    let block = [0.0f32; 960]
+    loop {
+        let n = desktop.Audio.pull(input,mut block,1)
+        let request = shared.with { mut e => e.request }
+        if request.stop { break }
+        if n != mix.BLOCK { continue }
+        let c = request.controls
+        if current.method != c.method || current.average != c.average {
+            processor = mix.Processor.new(c)
+        } else if current.tone != c.tone || current.limit_db != c.limit_db {
+            processor.adjust(c.tone,c.limit_db)
+        }
+        current = c
+        let levels = processor.process(mut block,request.meters)
+        let _ = desktop.Audio.push(output,block)
+        let stamp = std.perf.now_ns()
+        shared.with { mut e => e.accept(request,block,levels,stamp) }
+    }
+}
+
+test "waveform retains two seconds, expires stale peaks and measures half a second of energy" {
+    let h = History {}
+    let l = mix.Levels { before: mix.Meter { peak: 1.0, power: 1.0 },
+                         after: mix.Meter { peak: 0.5, power: 0.25 }, output: 0.7 }
+    for i in 0..235 { h.add(if i < 185 { mix.Levels {} } else { l },i*10000000) }
+    let signal = h.signal(2340000000)
+    assert signal.peaks.len() == 200
+    assert signal.peaks[199][0] == 60 && signal.peaks[199][1] == 54
+    assert ((signal.attenuation_db ?? 0.0)-6.0206).abs() < 0.001
+    assert h.signal(4340000001).peaks.len() == 0
+}
+
+test "a spectrum request uses a contiguous window and hiding releases it" {
+    let request = Request { controls: mix.Controls {}, spectrum: true }
+    let e = Exchange { request }
+    let _ = e.snapshot(request)
+    for i in 0..18 {
+        let samples = [0.0f32; 960]
+        for j in 0..960 { samples[j] = (i*960+j).to_f32() }
+        e.accept(request,samples,mix.Levels {},i)
+    }
+    let snap = e.snapshot(request)
+    assert snap.window.len() == mix.WINDOW*2
+    for i in 0..snap.window.len() { assert snap.window[i] == i.to_f32() }
+    let _ = e.snapshot(Request { controls: mix.Controls {} })
+    assert e.samples.len() == 0
+}

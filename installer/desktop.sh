@@ -1,28 +1,33 @@
 #!/usr/bin/env bash
 # Build a native macOS disk image or Ubuntu package from the workspace root.
 set -euo pipefail
-version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="orvia") | .version')
-host=$(rustc -vV | awk '/^host:/ { print $2 }')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p dist
-cargo build --workspace --locked --release --message-format=json-render-diagnostics > "$work/build.json"
-cargo-about generate --locked --target "$host" -o "$work/dependencies" installer/notices.hbs
-cat LICENSE installer/DeepFilterNet-NOTICE.txt assets/tabler/LICENSE "$work/dependencies" > "$work/THIRD-PARTY-NOTICES.txt"
+mkdir -p dist target/release
+version=$(python3 installer/distribution.py --notices "$work/THIRD-PARTY-NOTICES.txt")
+export BLOOD_CPU=generic
 
-case "$host" in
-    *-apple-darwin)
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)
+        arch=${1:-arm64}
+        case "$arch" in
+            arm64) host=aarch64 ;;
+            x86_64) host=x86_64 ;;
+            *) echo "Unsupported Mac target: $arch" >&2; exit 1 ;;
+        esac
+        python3 tools/prepare.py
+        python3 installer/macos/compile.py "$arch"
         app="$work/image/Orvia.app"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Orvia.iconset"
-        install -m755 target/release/orvia target/release/orvia-engine "$app/Contents/MacOS/"
+        install -m755 "target/release/$arch/orvia" "target/release/$arch/orvia-engine" "$app/Contents/MacOS/"
         cp installer/macos/Info.plist "$app/Contents/"
         plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$app/Contents/Info.plist"
-        icon_dir=$(jq -r 'select(.reason=="build-script-executed" and (.package_id | contains("/crates/settings#"))) | .out_dir' "$work/build.json")
+        python3 installer/icon.py "$work/orvia-1024.png"
         for size in 16 32 128 256 512; do
             for scale in 1 2; do
                 suffix=""; if [[ $scale == 2 ]]; then suffix="@2x"; fi
                 pixels=$((size * scale))
-                sips -z "$pixels" "$pixels" "$icon_dir/orvia-1024.png" --out "$work/Orvia.iconset/icon_${size}x${size}$suffix.png" >/dev/null
+                sips -z "$pixels" "$pixels" "$work/orvia-1024.png" --out "$work/Orvia.iconset/icon_${size}x${size}$suffix.png" >/dev/null
             done
         done
         iconutil -c icns "$work/Orvia.iconset" -o "$app/Contents/Resources/Orvia.icns"
@@ -31,12 +36,20 @@ case "$host" in
         codesign --force --sign - "$app"
         codesign --verify --deep --strict "$app"
         ln -s /Applications "$work/image/Applications"
-        hdiutil create -quiet -ov -format UDZO -srcfolder "$work/image" -volname Orvia "dist/Orvia-$version-macos-${host%%-*}.dmg"
+        hdiutil create -quiet -ov -format UDZO -srcfolder "$work/image" -volname Orvia "dist/Orvia-$version-macos-${host}.dmg"
         ;;
-    x86_64-unknown-linux-gnu)
+    Linux-x86_64)
+        python3 tools/prepare.py --wgpu
+        source installer/linux/environment.sh
+        blood --frozen build orvia.main --opt 3 -o target/release/orvia
+        blood --frozen build engine.main --opt 3 -o target/release/orvia-engine
         root="$work/package"
         install -Dm755 target/release/orvia "$root/usr/bin/orvia"
         install -Dm755 target/release/orvia-engine "$root/usr/bin/orvia-engine"
+        if readelf -d "$root/usr/bin/orvia" | grep -F libwgpu_native.so; then
+            echo "Unexpected dependency on a system WebGPU installation" >&2
+            exit 1
+        fi
         install -Dm644 assets/orvia.svg "$root/usr/share/icons/hicolor/scalable/apps/orvia.svg"
         install -Dm644 installer/linux/orvia.desktop "$root/usr/share/applications/orvia.desktop"
         install -Dm644 installer/linux/60-orvia.conf "$root/usr/share/pipewire/pipewire-pulse.conf.d/60-orvia.conf"
@@ -61,5 +74,5 @@ Description: Microphone mixer for games and recording
 EOF
         dpkg-deb --root-owner-group --build "$root" "dist/Orvia-$version-linux-amd64.deb"
         ;;
-    *) echo "Unsupported packaging target: $host" >&2; exit 1 ;;
+    *) echo "Unsupported packaging target: $(uname -sm)" >&2; exit 1 ;;
 esac

@@ -1,0 +1,209 @@
+namespace mix
+
+@derive(Copy)
+pub struct Complex { re: f32 = 0.0, im: f32 = 0.0 }
+
+@inline pub fn Complex.power(z: Complex) -> f32 { z.re*z.re + z.im*z.im }
+@inline pub fn Complex.scaled(z: Complex, a: f32) -> Complex { Complex { re: z.re*a, im: z.im*a } }
+@inline pub fn Complex.product(a: Complex, b: Complex) -> Complex {
+    Complex { re: a.re*b.re - a.im*b.im, im: a.im*b.re + a.re*b.im }
+}
+@inline fn Complex.conjugate(z: Complex) -> Complex { Complex { re: z.re, im: -z.im } }
+@inline fn Complex.plus(a: Complex, b: Complex) -> Complex { Complex { re: a.re+b.re, im: a.im+b.im } }
+@inline fn Complex.minus(a: Complex, b: Complex) -> Complex { Complex { re: a.re-b.re, im: a.im-b.im } }
+
+@inline fn Complex.minus_i(a: Complex) -> Complex { Complex { re: a.im, im: -a.re } }
+
+/// Fixed plans for the 960-sample denoisers and power-of-two analysis windows.
+/// Tables and working memory are created once per stream.
+pub struct Fourier {
+    n: u64
+    radix2: u64
+    order: Vec<u64>
+    roots: Vec<Complex>
+    work: Vec<Complex>
+}
+
+pub fn Fourier.new(n: u64) -> Fourier {
+    // One complex transform handles the even and odd samples of the real
+    // input. For 960 samples use 15 length-32 transforms, then radix 5 and 3.
+    let size = n/2
+    let m = if n == 960 { 32u64 } else { size }
+    assert n >= 2 && n%2 == 0 && m & (m-1) == 0
+    let order = Vec.filled(size,0u64)
+    let roots = Vec.with_capacity<Complex>(n)
+    for i in 0..size {
+        let x = i % m
+        let reverse = 0u64
+        let bit = 1u64
+        while bit < m {
+            reverse = 2*reverse + x%2
+            bit *= 2
+            x /= 2
+        }
+        let group = i/m
+        order[group/5 + 3*(group%5) + reverse*(size/m)] = i
+    }
+    for i in 0..n {
+        let a = -f64.TAU * i.to_f64() / n.to_f64()
+        roots.push(Complex { re: a.cos().to_f32(), im: a.sin().to_f32() })
+    }
+    Fourier { n, radix2: m, order, roots, work: Vec.filled(size, Complex {}) }
+}
+
+// The input is already in binary bit-reversed order. Fuse pairs of
+// radix-2 stages and reuse both rotations in each four-way butterfly.
+@inline fn stage_four(mut x: [Complex], roots: [Complex], step: u64) {
+    let jump = roots.len()/(step*4)
+    let start = 0u64
+    while start < x.len() {
+        for j in 0..step {
+            let i = start+j
+            let a = x[i]
+            let b = x[i+step]
+            let c = x[i+2*step]
+            let d = x[i+3*step]
+            if j != 0 {
+                let twice = roots[2*j*jump]
+                b = b.product(twice)
+                d = d.product(twice)
+            }
+            let even = a.plus(b)
+            let odd = a.minus(b)
+            let u = c.plus(d)
+            let v = c.minus(d)
+            if j != 0 {
+                let w = roots[j*jump]
+                u = u.product(w)
+                v = v.product(w)
+            }
+            v = v.minus_i()
+            x[i] = even.plus(u)
+            x[i+step] = odd.plus(v)
+            x[i+2*step] = even.minus(u)
+            x[i+3*step] = odd.minus(v)
+        }
+        start += step*4
+    }
+}
+
+@inline fn stage_two(mut x: [Complex], roots: [Complex], m: u64) {
+    let step = m/2
+    let jump = roots.len()/m
+    let start = 0u64
+    while start < x.len() {
+        for j in 0..step {
+            let a = x[start+j]
+            let b = x[start+j+step].product(roots[j*jump])
+            x[start+j] = a.plus(b)
+            x[start+j+step] = a.minus(b)
+        }
+        start += m
+    }
+}
+
+fn radix_two(mut x: [Complex], roots: [Complex], m: u64) {
+    let step = 1u64
+    while step*4 <= m {
+        stage_four(mut x,roots,step)
+        step *= 4
+    }
+    if step < m { stage_two(mut x,roots,m) }
+}
+
+// Combine the conjugate rotations in each butterfly. The constants are
+// cos/sin(2π/5), cos/sin(4π/5), and sin(2π/3), rounded once to f32.
+fn radix_five(mut x: [Complex], w: [Complex]) {
+    for group in 0..3 {
+        for f in 0..32 {
+            let i = 160*group+f
+            let a = x[i]
+            let b = x[i+32].product(w[f*6])
+            let c = x[i+64].product(w[f*12])
+            let d = x[i+96].product(w[f*18])
+            let e = x[i+128].product(w[f*24])
+            let s = b.plus(e)
+            let t = c.plus(d)
+            let p = b.minus(e).minus_i()
+            let q = c.minus(d).minus_i()
+            let even1 = a.plus(s.scaled(0.30901699)).minus(t.scaled(0.80901699))
+            let even2 = a.minus(s.scaled(0.80901699)).plus(t.scaled(0.30901699))
+            let odd1 = p.scaled(0.95105652).plus(q.scaled(0.58778525))
+            let odd2 = p.scaled(0.58778525).minus(q.scaled(0.95105652))
+            x[i] = a.plus(s).plus(t)
+            x[i+32] = even1.plus(odd1)
+            x[i+64] = even2.plus(odd2)
+            x[i+96] = even2.minus(odd2)
+            x[i+128] = even1.minus(odd1)
+        }
+    }
+}
+
+fn radix_three(mut x: [Complex], w: [Complex]) {
+    for i in 0..160 {
+        let a = x[i]
+        let b = x[i+160].product(w[i*2])
+        let c = x[i+320].product(w[i*4])
+        let sum = b.plus(c)
+        let even = a.minus(sum.scaled(0.5))
+        let odd = b.minus(c).minus_i().scaled(0.8660254)
+        x[i] = a.plus(sum)
+        x[i+160] = even.plus(odd)
+        x[i+320] = even.minus(odd)
+    }
+}
+
+fn Fourier.run(mut p: Fourier) {
+    let x = p.work.view_of_mut()
+    let w = p.roots.view_of()
+    if p.n == 960 {
+        // Constant stage sizes for the two audio models' hot path.
+        assert x.len() == 480 && w.len() == 960
+        stage_four(mut x,w,1)
+        stage_four(mut x,w,4)
+        stage_two(mut x,w,32)
+        radix_five(mut x,w)
+        radix_three(mut x,w)
+    } else { radix_two(mut x,w,p.radix2) }
+}
+
+/// Recover the two real transforms from pairs of mirrored bins, then
+/// rotate the odd samples by one sample time. DC and Nyquist are real.
+pub fn Fourier.forward(mut p: Fourier, frames: [f32], mut bins: [Complex], scale: f32) {
+    let m = p.n/2
+    for i in 0..m {
+        p.work[p.order[i]] = Complex { re: frames[2*i], im: frames[2*i+1] }
+    }
+    p.run()
+    let zero = p.work[0]
+    bins[0] = Complex { re: (zero.re+zero.im)*scale }
+    bins[m] = Complex { re: (zero.re-zero.im)*scale }
+    for i in 1..m/2+1 {
+        let a = p.work[i]
+        let b = p.work[m-i].conjugate()
+        let even = a.plus(b)
+        let odd = a.minus(b).product(p.roots[i]).minus_i()
+        bins[i] = even.plus(odd).scaled(0.5*scale)
+        bins[m-i] = even.minus(odd).conjugate().scaled(0.5*scale)
+    }
+}
+
+/// Reverse the pairing and conjugate around the same transform. Omitting
+/// the forward half scale gives the unnormalized inverse (gain n).
+pub fn Fourier.inverse(mut p: Fourier, bins: [Complex], mut frames: [f32]) {
+    let m = p.n/2
+    p.work[0] = Complex { re: bins[0].re+bins[m].re, im: bins[m].re-bins[0].re }
+    for i in 1..m/2+1 {
+        let a = bins[i]
+        let b = bins[m-i].conjugate()
+        let even = a.plus(b)
+        let odd = a.minus(b).product(p.roots[i].conjugate()).minus_i()
+        p.work[p.order[i]] = even.minus(odd).conjugate()
+        p.work[p.order[m-i]] = even.plus(odd)
+    }
+    p.run()
+    for i in 0..m {
+        frames[2*i] = p.work[i].re
+        frames[2*i+1] = -p.work[i].im
+    }
+}

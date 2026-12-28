@@ -1,0 +1,254 @@
+namespace mix
+
+// Only these values cross block boundaries. Copying this state once when
+// identical stereo separates avoids running two networks on mirrored audio.
+@derive(Copy)
+struct Recurrent {
+    erb: [f32; 102] = [0.0; 102]
+    spec: [f32; 588] = [0.0; 588]
+    encoder: [f32; 256] = [0.0; 256]
+    mask1: [f32; 256] = [0.0; 256]
+    mask2: [f32; 256] = [0.0; 256]
+    df1: [f32; 256] = [0.0; 256]
+    df2: [f32; 256] = [0.0; 256]
+    pending: [f32; 4800] = [0.0; 4800]
+    head: u64 = 0
+}
+
+struct Encoding {
+    e0: Vec<f32> = Vec.filled(2048,0.0)
+    e1: Vec<f32> = Vec.filled(1024,0.0)
+    e2: Vec<f32> = Vec.filled(512,0.0)
+    e3: Vec<f32> = Vec.filled(512,0.0)
+    c0: Vec<f32> = Vec.filled(6144,0.0)
+    embedding: [f32; 512] = [0.0; 512]
+    input: [f32; 256] = [0.0; 256]
+}
+
+struct Scratch {
+    rows: Vec<f32> = Vec.filled(6144,0.0)
+    output: Vec<f32> = Vec.filled(3072,0.0)
+}
+
+@inline fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+fn dot_product(x: [f32], w: [f32]) -> f32 {
+    let sum = 0.0f32
+    for i in 0..x.len() { sum += x[i] * w[i] }
+    sum
+}
+
+// 3 frames by 3 frequency bins. The real and imaginary inputs have
+// independent kernels and occupy the first and last 32 channels.
+fn first_layer(history: [f32], width: u64, taps: [f32], bias: [f32], mut out: [f32]) {
+    let split = width == 96
+    let pitch = width + 2
+    let zero = std.simd.f32x8.splat(0.0)
+    // Each group projects one input into 32 output channels. Reuse each
+    // history value across the group while preserving the tap order.
+    for group in 0..2 {
+        let c = group*32
+        let first = if split { group*pitch } else { 0u64 }
+        for f in 0..width {
+            let a = if split { zero } else { std.simd.f32x8.load_slice(bias,c) }
+            let b = if split { zero } else { std.simd.f32x8.load_slice(bias,c+8) }
+            let d = if split { zero } else { std.simd.f32x8.load_slice(bias,c+16) }
+            let e = if split { zero } else { std.simd.f32x8.load_slice(bias,c+24) }
+            for t in 0..3 {
+                let offset = first+f+(if split { t*2 } else { t })*pitch
+                for k in 0..3 {
+                    let j = (t*3+k)*64+c
+                    let h = std.simd.f32x8.splat(history[offset+k])
+                    a += std.simd.f32x8.load_slice(taps,j)*h
+                    b += std.simd.f32x8.load_slice(taps,j+8)*h
+                    d += std.simd.f32x8.load_slice(taps,j+16)*h
+                    e += std.simd.f32x8.load_slice(taps,j+24)*h
+                }
+            }
+            if !split {
+                a = std.simd.f32x8.select(a > zero,a,zero)
+                b = std.simd.f32x8.select(b > zero,b,zero)
+                d = std.simd.f32x8.select(d > zero,d,zero)
+                e = std.simd.f32x8.select(e > zero,e,zero)
+            }
+            let i = f*64+c
+            std.simd.f32x8.store_slice(a,mut out,i)
+            std.simd.f32x8.store_slice(b,mut out,i+8)
+            std.simd.f32x8.store_slice(d,mut out,i+16)
+            std.simd.f32x8.store_slice(e,mut out,i+24)
+        }
+    }
+}
+
+fn downsample(x: [f32], taps: [f32], stride: u64, mut y: [f32]) {
+    let rows = x.len()/64
+    for f in 0..rows/stride {
+        for block in 0..8 {
+            let c = 8*block
+            let sum = std.simd.f32x8.splat(0.0)
+            for k in 0..3 {
+                let i = f*stride+k
+                if i == 0 || i > rows { continue }
+                sum += std.simd.f32x8.load_slice(taps,k*64+c)*std.simd.f32x8.load_slice(x,(i-1)*64+c)
+            }
+            std.simd.f32x8.store_slice(sum,mut y,f*64+c)
+        }
+    }
+}
+
+fn upsample(x: [f32], taps: [f32], mut y: [f32]) {
+    let n = x.len()/64-1
+    for j in 0..n {
+        for c in 0..64 {
+            let i = j*64+c
+            let next = taps[c]*x[i+64]
+            y[j*128+c] = taps[c+64]*x[i]
+            y[j*128+c+64] = taps[c+128]*x[i] + next
+        }
+    }
+}
+
+fn Path.add(p: Path, x: [f32], mut y: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    for block in 0..x.len()/8 {
+        let i = block*8
+        let scale = std.simd.f32x8.load_slice(p.scale.view_of(),i%64)
+        let bias = std.simd.f32x8.load_slice(p.bias.view_of(),i%64)
+        let add = std.simd.f32x8.load_slice(x,i)*scale+bias
+        let sum = std.simd.f32x8.load_slice(y,i)+std.simd.f32x8.select(add > zero,add,zero)
+        std.simd.f32x8.store_slice(sum,mut y,i)
+    }
+}
+
+fn Conv.linear(c: Conv, input: [f32], mut out: [f32]) needs { Kernels } {
+    c.matrix.run(input, mut out, (out.len()/64).to_u32(), 64, true)
+}
+
+fn Conv.down(c: Conv, x: [f32], stride: u64, mut out: [f32], mut scratch: [f32]) needs { Kernels } {
+    downsample(x, c.taps.view_of(), stride, mut scratch)
+    c.linear(scratch, mut out)
+}
+
+fn Encoding.prepare(mut a: Encoding, net: Network, h: Recurrent, mut s: Scratch) needs { Kernels } {
+    let tmp = s.rows.slice_mut(0,6144)
+    first_layer(h.erb[0..102], 32, net.first.view_of(), net.bias.view_of(), mut a.e0.slice_mut(0,2048))
+    net.down1.down(a.e0.view_of(), 2, mut a.e1.slice_mut(0,1024), mut tmp)
+    net.down2.down(a.e1.view_of(), 2, mut a.e2.slice_mut(0,512), mut tmp)
+    net.down3.down(a.e2.view_of(), 1, mut a.e3.slice_mut(0,512), mut tmp)
+    first_layer(h.spec[0..588], 96, net.df0.taps.view_of(), net.bias.view_of(), mut tmp)
+    net.df0.matrix.run(tmp, mut a.c0.slice_mut(0,6144), 96, 64, true)
+    net.df1.down(a.c0.view_of(), 2, mut s.output.slice_mut(0,3072), mut tmp)
+    net.embed.grouped(s.output.view_of(), mut a.embedding[0..512])
+    for i in 0..512 { a.embedding[i] += a.e3[i] }
+    net.enc_in.grouped(a.embedding[0..512], mut a.input[0..256])
+}
+
+fn gates(gi: [f32], gh: [f32], mut hidden: [f32]) needs { Kernels } {
+    if Kernels.gates(gi,gh,mut hidden) != 0 { return }
+    for j in 0..256 {
+        let z = sigmoid(gi[j]+gh[j])
+        let r = sigmoid(gi[256+j]+gh[256+j])
+        let n = (gi[512+j] + r*gh[512+j]).tanh()
+        hidden[j] = n + z*(hidden[j]-n)
+    }
+}
+
+// Run either one or two rows. The second row is used only if both channels
+// select the same decoder. Unselected branches keep their own recurrent state.
+fn Gru.apply(g: Gru, x: [f32], mut h: [f32], x2: [f32], mut h2: [f32], pair: bool) needs { Kernels } {
+    let gi = [0.0f32; 1536]
+    let gh = [0.0f32; 1536]
+    if pair {
+        let inputs = [0.0f32; 512]
+        let states = [0.0f32; 512]
+        for j in 0..256 {
+            inputs[j] = x[j]
+            inputs[256+j] = x2[j]
+            states[j] = h[j]
+            states[256+j] = h2[j]
+        }
+        g.inputs.run(inputs[0..512], mut gi[0..1536], 2, 768, false)
+        g.recurrent.run(states[0..512], mut gh[0..1536], 2, 768, false)
+        gates(gi[768..1536], gh[768..1536], mut h2)
+    } else {
+        g.inputs.run(x, mut gi[0..768], 1, 768, false)
+        g.recurrent.run(h, mut gh[0..768], 1, 768, false)
+    }
+    gates(gi[0..768], gh[0..768], mut h)
+}
+
+fn Encoding.snr(mut a: Encoding, net: Network, state: Recurrent) -> f32 needs { Kernels } {
+    net.enc_out.grouped(state.encoder[0..256], mut a.embedding[0..512])
+    sigmoid(dot_product(a.embedding[0..512],net.snr.view_of()) + net.snr_bias)*50.0 - 15.0
+}
+
+fn Up.run(stage: Up, skip: [f32], mut data: [f32], mut tmp: [f32], expand: bool) needs { Kernels } {
+    let len = skip.len()
+    stage.path.add(skip, mut data)
+    if expand { upsample(data[0..len+64], stage.conv.taps.view_of(), mut tmp) }
+    else { downsample(data[0..len], stage.conv.taps.view_of(), 1, mut tmp) }
+    stage.conv.linear(tmp, mut data[0..(if expand { len*2 } else { len })])
+}
+
+// Both transposed convolutions consume one more frequency row than their
+// input width. The streaming model retains rows 8 and 16 from the previous
+// decoded mask for this purpose, even across a pause. Make these per-channel
+// inputs explicit so the shared scratch buffer cannot leak between channels.
+@derive(Copy)
+struct MaskEdges {
+    row8: [f32; 64] = [0.0; 64]
+    row16: [f32; 64] = [0.0; 64]
+}
+
+fn Encoding.mask(a: Encoding, net: Network, state: [f32], mut edges: MaskEdges,
+                 mut s: Scratch, mut gains: [f32]) needs { Kernels } {
+    let tmp = s.rows.slice_mut(0,6144)
+    let y = s.output.slice_mut(0,2048)
+    net.erb_out.grouped(state, mut y)
+    for i in 0..64 {
+        y[512+i] = edges.row8[i]
+        y[1024+i] = edges.row16[i]
+    }
+    net.up3.run(a.e3.view_of(), mut y, mut tmp, false)
+    net.up2.run(a.e2.view_of(), mut y, mut tmp, true)
+    net.up1.run(a.e1.view_of(), mut y, mut tmp, true)
+    net.path.add(a.e0.view_of(), mut y)
+    for i in 0..64 {
+        edges.row8[i] = y[512+i]
+        edges.row16[i] = y[1024+i]
+    }
+    for f in 0..32 {
+        let sum = net.output_bias
+        for k in 0..3 {
+            if f+k == 0 || f+k > 32 { continue }
+            let start = (f+k-1)*64
+            sum += dot_product(y[start..start+64], net.output[k*64..k*64+64])
+        }
+        gains[f] = sigmoid(sum)
+    }
+}
+
+fn Encoding.coefficients(a: Encoding, net: Network, mut h: Recurrent, mut s: Scratch, mut coefs: [f32]) needs { Kernels } {
+    let x = [0.0f32; 256]
+    net.skip.run(a.embedding[0..512], mut x[0..256], 1, 16, false)
+    for i in 0..256 { x[i] += h.df2[i] }
+    // Each projection contributes to the current or one of four future blocks.
+    let y = s.output.slice_mut(0,1536)
+    for tap in 0..5 {
+        let start = (h.head+4-tap)%5*960
+        net.taps[tap].run(a.c0.view_of(), mut y, 96, 16, false)
+        for f in 0..96 {
+            for j in 0..10 { h.pending[start+f*10+j] += y[f*16+j] }
+        }
+    }
+    net.df_out.run(x[0..256], mut y, 1, 60, false)
+    if Kernels.activate(mut y[..960]) == 0 {
+        for i in 0..960 { y[i] = y[i].tanh() }
+    }
+    for i in 0..960 {
+        let slot = h.head*960+i
+        coefs[i] = y[i] + (h.pending[slot] + net.df_bias[i%10]).max(0.0)
+        h.pending[slot] = 0.0
+    }
+    h.head = (h.head+1)%5
+}

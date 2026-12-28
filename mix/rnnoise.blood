@@ -1,0 +1,194 @@
+namespace mix
+
+const BAND: [u64; 22] = [0,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,136,160,192,240,312,400]
+
+fn RnModel.correlation(m: RnModel, x: [Complex], p: [Complex]) -> [f32; 22] {
+    let out = [0.0f32; 22]
+    let left = 0.0f32
+    for i in 0..21 {
+        let right = 0.0f32
+        for f in BAND[i]..BAND[i+1] {
+            let part = m.blend[f]
+            let value = x[f].re*p[f].re + x[f].im*p[f].im
+            left += (1.0-part)*value
+            right += part*value
+        }
+        out[i] = left
+        left = right
+    }
+    out[0] *= 2.0
+    out[21] = left*2.0
+    out
+}
+
+fn RnModel.interpolate(m: RnModel, values: [f32], mut bins: [f32]) {
+    for i in 0..21 {
+        for j in BAND[i]..BAND[i+1] {
+            let f = m.blend[j]
+            bins[j] = (1.0-f)*values[i]+f*values[i+1]
+        }
+    }
+}
+
+@derive(Copy)
+struct RnChannel {
+    pitch: Pitch = Pitch {}
+    history: [f32; 1728] = [0.0; 1728]
+    hp: [f32; 2] = [0.0; 2]
+    ceps: [f32; 176] = [0.0; 176]
+    index: u64 = 0
+    gain: [f32; 22] = [0.0; 22]
+    tail: [f32; 480] = [0.0; 480]
+    repeat: bool = false
+    repeated: [f32; 480] = [0.0; 480]
+    network: RnHistory = RnHistory {}
+}
+
+fn RnChannel.push(mut ch: RnChannel, samples: [f32]) {
+    for i in 0..1248 { ch.history[i] = ch.history[i+480] }
+    for i in 0..480 {
+        let x = samples[i].to_f64()*32768.0
+        let y = x+ch.hp[0].to_f64()
+        ch.hp[0] = (ch.hp[1].to_f64()+(-2.0*x+1.99599f32.to_f64()*y)).to_f32()
+        ch.hp[1] = (x-0.996f32.to_f64()*y).to_f32()
+        ch.history[1248+i] = y.to_f32()
+    }
+}
+
+fn RnChannel.spectrum(ch: RnChannel, m: RnModel, mut fft: Fourier, lag: u64, mut bins: [Complex]) {
+    let data = [0.0f32; 960]
+    for i in 0..960 { data[i] = ch.history[768-lag+i]*m.window[i] }
+    fft.forward(data, mut bins, m.scale)
+}
+
+fn RnChannel.features(mut ch: RnChannel, m: RnModel, cross: [f32], power: [f32], mut out: [f32]) -> bool {
+    let energy = 0.0f32
+    let log_max = -2.0f32
+    let follow = -2.0f32
+    let logs = [0.0f32; 22]
+    for i in 0..22 {
+        logs[i] = (0.01+power[i]).log10().max(log_max-7.0).max(follow-1.5)
+        log_max = log_max.max(logs[i])
+        follow = (follow-1.5).max(logs[i])
+        energy += power[i]
+    }
+    if energy < 0.04 { return false }
+    m.cosine(cross,mut out[34..40])
+    out[34] -= 1.3
+    out[35] -= 0.9
+    out[40] = 0.01*(ch.pitch.period.to_f32()-300.0)
+    m.cosine(logs,mut out[..22])
+    out[0] -= 12.0
+    out[1] -= 4.0
+    let current = ch.index*22
+    let prev = (ch.index+7)%8*22
+    let old = (ch.index+6)%8*22
+    ch.index = (ch.index+1)%8
+    for i in 0..22 { ch.ceps[current+i] = out[i] }
+    for i in 0..6 {
+        let a = out[i]
+        let b = ch.ceps[prev+i]
+        let c = ch.ceps[old+i]
+        out[i] = a+b+c
+        out[22+i] = a-c
+        out[28+i] = a-2.0*b+c
+    }
+    let variation = 0.0f32
+    for i in 0..8 {
+        let nearest = 1.0e15f32
+        for j in 0..8 {
+            if i == j { continue }
+            let distance = 0.0f32
+            for k in 0..22 {
+                let delta = ch.ceps[i*22+k]-ch.ceps[j*22+k]
+                distance += delta*delta
+            }
+            nearest = nearest.min(distance)
+        }
+        variation += nearest
+    }
+    out[41] = variation/8.0-2.1
+    true
+}
+
+fn RnChannel.enhance(mut ch: RnChannel, m: RnModel, mut x: [Complex], p: [Complex]) -> bool needs { Kernels } {
+    let signal = m.correlation(x,x)
+    let pitch = m.correlation(p,p)
+    let cross = m.correlation(x,p)
+    for i in 0..22 { cross[i] /= (0.001+signal[i]*pitch[i]).sqrt() }
+    let data = [0.0f32; 42]
+    if !ch.features(m,cross,signal,mut data) { return false }
+    let gains = [0.0f32; 22]
+    ch.network.infer(data,mut gains)
+    let ratio = [0.0f32; 22]
+    for i in 0..22 {
+        let e = cross[i]*cross[i]
+        let g = gains[i]*gains[i]
+        let v = if cross[i] > gains[i] { 1.0f32 } else { e*(1.0-g)/(0.001+g*(1.0-e)) }
+        ratio[i] = v.clamp(0.0,1.0).sqrt()*(signal[i]/(1.0e-8+pitch[i])).sqrt()
+    }
+    let scale = [0.0f32; 481]
+    m.interpolate(ratio,mut scale)
+    for i in 0..481 { x[i] = x[i].plus(p[i].scaled(scale[i])) }
+    let updated = m.correlation(x,x)
+    for i in 0..22 {
+        ratio[i] = (signal[i]/(1.0e-8+updated[i])).sqrt()
+        ch.gain[i] = gains[i].max(0.6*ch.gain[i])
+    }
+    m.interpolate(ratio,mut scale)
+    for i in 0..481 { x[i] = x[i].scaled(scale[i]) }
+    m.interpolate(ch.gain,mut scale)
+    for i in 0..481 { x[i] = x[i].scaled(scale[i]) }
+    true
+}
+
+fn RnChannel.constant(ch: RnChannel, bits: u32) -> bool {
+    for v in ch.history { if v.to_bits() != bits { return false } }
+    true
+}
+
+fn RnChannel.process(mut ch: RnChannel, m: RnModel, mut fft: Fourier, mut samples: [f32]) needs { Kernels } {
+    let silent = true
+    for v in samples { if v.to_bits() != 0 { silent = false; break } }
+    if silent && ch.repeat {
+        for i in 0..480 { samples[i] = ch.repeated[i] }
+        return
+    }
+    let bits = ch.history[0].to_bits()
+    let stable = silent && ch.constant(bits)
+    let hp = ch.hp
+    let pitch = ch.pitch
+    ch.push(samples)
+    let period = ch.pitch.estimate(ch.history)
+    let x = [Complex {}; 481]
+    let p = [Complex {}; 481]
+    ch.spectrum(m,mut fft,0,mut x)
+    ch.spectrum(m,mut fft,period,mut p)
+    let active = ch.enhance(m,mut x,p)
+    ch.repeat = !active && stable && ch.constant(bits) && hp[0].to_bits() == ch.hp[0].to_bits()
+        && hp[1].to_bits() == ch.hp[1].to_bits() && pitch.period == period
+        && ch.pitch.gain.to_bits() == pitch.gain.to_bits()
+    let time = [0.0f32; 960]
+    fft.inverse(x,mut time)
+    for i in 0..480 {
+        let a = time[i]*0.5*m.window[i]
+        samples[i] = (a+ch.tail[i])/32768.0
+        ch.tail[i] = time[480+i]*0.5*m.window[480+i]
+        if ch.repeat { ch.repeated[i] = (a+ch.tail[i])/32768.0 }
+    }
+}
+
+struct RnNoise {
+    model: RnModel
+    fft: Fourier
+    left: RnChannel = RnChannel {}
+    right: RnChannel = RnChannel {}
+}
+
+fn RnNoise.new() -> RnNoise { RnNoise { model: RnModel.load(), fft: Fourier.new(960) } }
+
+fn RnNoise.process(mut rn: RnNoise, mut l: [f32], mut r: [f32], stereo: bool, split: bool) needs { Kernels } {
+    if split { rn.right = rn.left }
+    rn.left.process(rn.model,mut rn.fft,mut l)
+    if stereo { rn.right.process(rn.model,mut rn.fft,mut r) }
+}

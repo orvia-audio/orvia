@@ -1,0 +1,179 @@
+namespace orvia
+
+// Measure 300 ms of room sound, then require four consecutive 20 ms blocks
+// above the noise floor. A brief click cannot start or prolong a reading.
+struct Reader {
+    baseline: [f32; 15] = [0.0f32; 15]
+    measured: u64 = 0
+    floor: f32 = 0.0
+    onset: u64 = 0
+    quiet: u64 = 0
+    resuming: u64 = 0
+    speaking: bool = false
+    done: bool = false
+    power: [f32; 2] = [0.0f32; 2]
+    frames: u64 = 0
+}
+
+fn Reader.ready(r: Reader) -> bool { r.measured == 15 }
+
+fn Reader.observe(mut r: Reader, power: f32, armed: bool) {
+    if !r.ready() {
+        let i = r.measured
+        while i > 0 && r.baseline[i-1] > power {
+            r.baseline[i] = r.baseline[i-1]
+            i -= 1
+        }
+        r.baseline[i] = power
+        r.measured += 1
+        if r.ready() { r.floor = r.baseline[12] }
+    } else if armed && !r.speaking {
+        if power > (r.floor*6.3).max(1e-8) {
+            r.onset += 1
+            r.speaking = r.onset >= 4
+        } else {
+            r.onset = 0
+            r.floor += 0.04*(power-r.floor)
+        }
+    } else if r.speaking {
+        if power <= (r.floor*4.0).max(4e-9) {
+            r.quiet += 1
+            r.resuming = 0
+        } else {
+            r.resuming += 1
+            if r.resuming >= 3 { r.quiet = 0 }
+        }
+    }
+    if r.quiet >= 75 { r.done = true }
+}
+
+fn Reader.listen(mut r: Reader, samples: [f32], armed: bool) {
+    for i in 0..samples.len()/2 {
+        let left = samples[i*2]
+        let right = samples[i*2+1]
+        r.power[0] += left*left
+        r.power[1] += right*right
+        r.frames += 1
+        if r.frames == 960 {
+            let power = r.power[0].max(r.power[1])/960.0
+            r.observe(power,armed)
+            r.frames = 0
+            r.power = [0.0f32; 2]
+            if r.done { break }
+        }
+    }
+}
+
+@derive(Copy)
+enum CaptureKind { Save, Voice, Room, Preview, Detect }
+
+struct Capture {
+    stream: u64 = 0
+    kind: CaptureKind = .Save
+    draft: Draft = Draft {}
+    reader: Reader = Reader {}
+    last_data: u64 = 0
+    room: Room = Room {}
+}
+
+fn Capture.active(c: Capture) -> bool { c.stream != 0 }
+fn Capture.duration(c: Capture) -> f32 {
+    if c.kind is .Room { c.room.seen.to_f32()/mix.RATE.to_f32() } else { c.draft.clip.duration() }
+}
+
+fn Capture.start(mut c: Capture, dir: str, source: desktop.Device, kind: CaptureKind) -> bool
+        needs { std.sys.Fs, Storage, desktop.Audio } {
+    if c.active() { return false }
+    c = Capture { kind }
+    if !(kind is .Detect) {
+        let .Some(d) = Draft.begin(dir,kind is .Save) else { return false }
+        c.draft = move d
+    }
+    c.stream = source.open(false,0)
+    c.last_data = std.perf.now_ns()
+    if !c.active() { c.draft.discard(); return false }
+    true
+}
+
+fn Capture.discard(mut c: Capture) needs { desktop.Audio, std.sys.Fs, Storage } {
+    desktop.Audio.close(c.stream)
+    c.stream = 0
+    c.draft.discard()
+    c.room = Room {}
+}
+
+// The regular WAV preserves all waiting audio. Guided speech retains one to
+// two seconds before onset so long pauses do not dominate the analysis.
+fn Capture.trim(mut c: Capture) -> bool needs { Storage } {
+    let frames = c.draft.clip.frames
+    if c.reader.speaking || c.reader.onset > 0 || frames <= 2*mix.RATE+c.reader.frames { return true }
+    let keep = mix.RATE+c.reader.frames
+    let saved = Vec.filled(2*keep,0.0f32)
+    if !c.draft.clip.read(frames-keep,mut saved.slice_mut(0,2*keep)) { return false }
+    c.draft.clip.frames = 0
+    c.draft.clip.append(saved.view_of())
+}
+
+fn Capture.collect(mut c: Capture) -> bool needs { Storage, desktop.Audio } {
+    if !c.active() || desktop.Audio.counter(c.stream,desktop.HEALTHY) == 0 ||
+       desktop.Audio.counter(c.stream,desktop.DROPPED) != 0 { return false }
+    let armed = c.reader.ready()
+    let buf = [0.0f32; 9600]
+    loop {
+        let n = desktop.Audio.pull(c.stream,mut buf,0)
+        if n == 0 { break }
+        c.last_data = std.perf.now_ns()
+        let samples = buf[..2*n]
+        if c.kind is .Room { c.room.collect(samples); continue }
+        if !(c.kind is .Preview) { c.reader.listen(samples,armed) }
+        if !(c.kind is .Detect) && !c.draft.clip.append(samples) { return false }
+        if c.kind is .Voice && !c.trim() { return false }
+    }
+    std.perf.now_ns() <= c.last_data+4000000000
+}
+
+fn Capture.finish(mut c: Capture, dir: str) -> Option<Clip> needs { Storage, desktop.Audio, std.sys.Fs } {
+    defer c.discard()
+    if !c.collect() { return .None }
+    if c.kind is .Room {
+        c.room.finish()
+        if c.room.best.len() == 0 || !c.draft.clip.append(c.room.best.view_of()) { return .None }
+    }
+    c.draft.finish(dir)
+}
+
+fn Reader.blocks(mut r: Reader, power: f32, count: u64) {
+    for i in 0..count { r.observe(power,r.ready()) }
+}
+
+test "no silence cutoff before speech and no false start on a short click" {
+    let r = Reader {}
+    r.blocks(1e-6,600)
+    assert r.ready() && !r.speaking && !r.done
+    r.blocks(0.02,2)
+    r.blocks(1.2e-6,100)
+    assert !r.speaking && !r.done
+}
+
+test "quiet short speech, pauses, clicks during release and resumed speech" {
+    let r = Reader {}
+    r.blocks(1e-8,15)
+    r.blocks(1e-6,10)
+    r.blocks(1e-8,74)
+    assert r.speaking && !r.done
+    r.blocks(1e-6,3)
+    r.blocks(1e-8,74)
+    r.blocks(1e-6,2)
+    assert !r.done
+    r.blocks(1e-8,1)
+    assert r.done
+}
+
+test "speech in the right channel is detected across partial input callbacks" {
+    let r = Reader {}
+    r.blocks(0.0,15)
+    let x = [0.0f32; 1024]
+    for i in 0..512 { x[2*i+1] = 0.1 }
+    for i in 0..8 { r.listen(x,true) }
+    assert r.speaking && r.frames == 256
+}

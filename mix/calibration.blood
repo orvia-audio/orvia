@@ -1,0 +1,197 @@
+namespace mix
+
+// Recordings are seekable. Only block powers and a 30 ms alignment buffer
+// stay in RAM. A reader can also stop an abandoned analysis at any block.
+pub service Guide {
+    fn read(part: u64, frame: u64, mut stereo: [f32]) -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum SampleError { Incomplete, UnclearSpeech, Clipped }
+
+@derive(Copy, Show)
+pub struct Recommendation {
+    limit_db: u16 = 0
+    onset_loss_db: f32 = 0.0
+    room_reduction_db: f32 = 0.0
+}
+
+@derive(Copy)
+struct Energy {
+    dry: f64 = 0.0
+    wet: f64 = 0.0
+    cross: f64 = 0.0
+}
+
+fn Energy.reduction(e: Energy, dry: f64) -> f32 {
+    let wet = 1.0-dry
+    let after = dry*dry*e.dry + wet*wet*e.wet + 2.0*dry*wet*e.cross
+    (10.0*(e.dry.max(1e-16)/after.max(1e-16)).log10()).to_f32()
+}
+
+fn choose(room: Energy, onsets: [Energy]) -> Recommendation {
+    let eligible = Vec.with_capacity<Recommendation>(101)
+    let best = 0.0f32
+    for db in 0..=100 {
+        let dry = if db == 100 { 0.0f64 } else { 10.0f64.pow(-db.to_f64()/20.0) }
+        let worst = 0.0f32
+        for onset in onsets { worst = worst.max(onset.reduction(dry)) }
+        if worst <= 6.01 {
+            let reduction = room.reduction(dry)
+            eligible.push(Recommendation { limit_db: db.to_u16(), onset_loss_db: worst, room_reduction_db: reduction })
+            best = best.max(reduction)
+        }
+    }
+    for candidate in eligible {
+        if candidate.room_reduction_db >= (best-0.5).min(9.0) { return candidate }
+    }
+    // Zero suppression is always safe.
+    Recommendation {}
+}
+
+fn percentile(powers: [f64], numerator: u64, denominator: u64) -> f64 {
+    let values = Vec.with_capacity<f64>(powers.len())
+    for p in powers { values.push(p) }
+    values.sort_unstable()
+    values[values.len()*numerator/denominator]
+}
+
+fn sum_power(x: [f64]) -> f64 {
+    let sum = 0.0f64
+    for p in x { sum += p }
+    sum
+}
+
+fn active_blocks(x: [f64], floor: f64) -> u64 {
+    let n = 0u64
+    for v in x { if v > floor { n += 1 } }
+    n
+}
+
+fn onsets(x: [f64], start: u64, floor: f64, mut windows: Vec<u64>) fails { SampleError } {
+    if x.len() < 20 { fail .UnclearSpeech }
+    let threshold = floor.max(percentile(x,9,10)*0.025)
+    if active_blocks(x,threshold) < 20 { fail .UnclearSpeech }
+    for i in 0..=x.len()-15 {
+        if x[i] <= threshold || active_blocks(x[i..i+4],threshold) < 3 { continue }
+        let previous = windows.len()
+        for j in 0..3 {
+            let k = i+j*5
+            if sum_power(x[k..k+5]) > 5.0*floor { windows.push(start+k) }
+        }
+        if windows.len() == previous { fail .UnclearSpeech }
+        return
+    }
+    fail .UnclearSpeech
+}
+
+@derive(Copy)
+struct Phrases { room: u64, middle: u64, second: u64, end: u64 }
+
+// Play the same room before each phrase, through one continuous filter.
+fn Phrases.read(p: Phrases, i: u64, mut out: [f32]) needs { Guide } fails { SampleError } {
+    if i >= p.end {
+        for v in mut out { v = 0.0 }
+        return
+    }
+    let (part, block) = if i < p.room { (0u64,i) }
+        else if i < p.middle { (1u64,i-p.room) }
+        else if i < p.second { (0u64,i-p.middle) }
+        else { (2u64,i-p.second) }
+    if !Guide.read(part,block*BLOCK,mut out) { fail .Incomplete }
+}
+
+fn check_samples(x: [f32]) -> u64 fails { SampleError } {
+    let clipped = 0u64
+    for i in 0..x.len()/2 {
+        let l = x[i*2]
+        let r = x[i*2+1]
+        if !l.is_finite() || !r.is_finite() { fail .Incomplete }
+        if l.abs() >= 0.999 || r.abs() >= 0.999 { clipped += 1 }
+    }
+    clipped
+}
+
+fn mix_sample(x: [f32], i: u64, ch: u64, average: bool) -> f32 {
+    if average { 0.5*(x[i*2]+x[i*2+1]) } else { x[i*2+ch] }
+}
+
+/// Select the least aggressive attenuation that reduces the room by 9 dB
+/// (or within 0.5 dB of the achievable best) without losing the start of speech.
+pub fn recommend_limit(room: u64, first: u64, second: u64, average: bool) -> Recommendation
+        needs { Guide, Kernels } fails { SampleError } {
+    let r = room/BLOCK
+    if r == 0 { fail .Incomplete }
+    let middle = r+first/BLOCK
+    let p = Phrases { room: r, middle, second: middle+r, end: middle+r+second/BLOCK }
+    let powers = Vec.with_capacity<f64>(p.end)
+    let channels = if average { 1u64 } else { 2u64 }
+    let scale = (channels*BLOCK).to_f64()
+    let clipped = 0u64
+    let samples = [0.0f32; 960]
+    for i in 0..p.end {
+        if i >= middle && i < p.second {
+            let value = powers[i-middle]
+            powers.push(value)
+            continue
+        }
+        p.read(i,mut samples)?
+        let count = check_samples(samples)?
+        clipped += if i < r { count*2 } else { count }
+        let power = 0.0f64
+        for ch in 0..channels {
+            for j in 0..BLOCK {
+                let v = mix_sample(samples,j,ch,average).to_f64()
+                power += v*v
+            }
+        }
+        powers.push(power/scale)
+    }
+    if clipped > BLOCK { fail .Clipped }
+    let floor = (percentile(powers.slice(0,r),9,10)*4.0).max(1e-8)
+    let windows = Vec.with_capacity<u64>(6)
+    onsets(powers.slice(r,middle),r,floor,mut windows)?
+    onsets(powers.slice(p.second,p.end),p.second,floor,mut windows)?
+    let last = windows[windows.len()-1]+5
+    let energies = Vec.filled(windows.len()+1, Energy {})
+    let filter = DeepFilter.new(100)
+    let independent = false
+    let dry = [[0.0f32; 960]; 4]
+    for i in 0..last+3 {
+        p.read(i,mut samples)?
+        dry[i%4] = samples
+        let l = [0.0f32; 480]
+        let right = [0.0f32; 480]
+        let distinct = false
+        for j in 0..BLOCK {
+            l[j] = mix_sample(samples,j,0,average)
+            right[j] = samples[2*j+1]
+            if !average && l[j].to_bits() != right[j].to_bits() { distinct = true }
+        }
+        let split = distinct && !independent
+        independent = independent || distinct
+        filter.process(mut l,mut right,independent,split,100)
+        if i < 3 { continue }
+        let index = i-3
+        let slot = 0u64
+        if index >= r {
+            for w in 0..windows.len() {
+                if index >= windows[w] && index < windows[w]+5 { slot = w+1; break }
+            }
+            if slot == 0 { continue }
+        }
+        let wet = 0.0f64
+        let cross = 0.0f64
+        for ch in 0..channels {
+            for j in 0..BLOCK {
+                let v = (if ch == 0 || !independent { l[j] } else { right[j] }).to_f64()
+                wet += v*v
+                cross += mix_sample(dry[index%4],j,ch,average).to_f64()*v
+            }
+        }
+        energies[slot].dry += powers[index]
+        energies[slot].wet += wet/scale
+        energies[slot].cross += cross/scale
+    }
+    choose(energies[0],energies.slice(1,energies.len()))
+}

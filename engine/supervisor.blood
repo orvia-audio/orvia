@@ -1,0 +1,200 @@
+namespace engine
+
+@derive(Copy)
+struct Interests { waveform: bool, spectrum: bool, summary: bool }
+
+fn Interests.any(i: Interests) -> bool { i.waveform || i.spectrum || i.summary }
+
+fn interests(dir: str, now: u64) -> Interests needs { std.sys.Fs } {
+    Interests {
+        waveform: desktop.recent(dir,"observe-window-waveform",now) || desktop.recent(dir,"observe",now)
+        spectrum: desktop.recent(dir,"observe-window-spectrum",now) || desktop.recent(dir,"observe-spectrum",now)
+        summary: desktop.recent(dir,"observe-window-summary",now) || desktop.recent(dir,"observe-test-summary",now) ||
+                 desktop.recent(dir,"observe-summary",now)
+    }
+}
+
+struct Supervisor {
+    dir: str
+    stop_path: str
+    log: Log
+    mode: Option<mix.Method> = .None
+    message: str = ""
+    last: Option<desktop.Status> = .None
+    published: u64 = 0
+    monitoring: bool = false
+    error: Option<str> = .None
+    language: str = "system"
+    system_ja: bool = false
+}
+
+fn Supervisor.settings(mut s: Supervisor) -> Option<desktop.Settings> needs { std.sys.Fs, std.sys.Clock } {
+    let value = desktop.load(s.dir)
+    if value is .Some(data) {
+        if s.mode != Option.Some(data.method()) {
+            let method: Option<str> = if data.suppress_noise { .Some(data.noise_method.clone()) } else { .None }
+            s.log.record(.Noise(method))
+            s.mode = .Some(data.method())
+        }
+        s.language = data.language.clone()
+    }
+    value
+}
+
+fn Supervisor.report(mut s: Supervisor, error: str) needs { std.sys.Fs, std.sys.Clock } {
+    if s.message != error {
+        s.message = error.clone()
+        s.log.record(.RouteError(error.clone()))
+    }
+}
+
+fn Supervisor.publish(mut s: Supervisor, visible: bool, move status: desktop.Status) needs { std.sys.Fs, std.sys.Clock } {
+    if s.monitoring != status.monitoring || s.error != status.monitor_error {
+        if status.monitor_error is .Some(detail) { s.log.record(.MonitorError(detail.clone())) }
+        else if status.monitoring || s.monitoring { s.log.record(.Monitoring(status.monitoring)) }
+        s.monitoring = status.monitoring
+        s.error = status.monitor_error.clone()
+    }
+    let path = "${s.dir}/status.json"
+    if !visible {
+        if s.last is .Some(_) {
+            let _ = desktop.remove(path)
+            s.last = .None
+        }
+        return
+    }
+    let now = std.perf.now_ns()
+    status.window_observers = true
+    status.message = s.message.clone()
+    if now < s.published+1000000000 && s.last is .Some(previous) {
+        status.observed = previous.observed
+        if status == previous { return }
+    }
+    status.observed = desktop.Stamp.from_ns(desktop.wall_ns())
+    if desktop.atomic(path,std.json.encode<desktop.Status>(status)) {
+        s.last = .Some(move status)
+        s.published = now
+    }
+}
+
+fn Supervisor.wait(mut s: Supervisor, observed: bool) -> bool needs { std.sys.Fs, desktop.Shell, Tray } {
+    desktop.Shell.reap()
+    let end = std.perf.now_ns()+if observed { 200000000u64 } else { 500000000u64 }
+    loop {
+        let now = std.perf.now_ns()
+        if now >= end { break }
+        if !s.menu(((end-now+999999)/1000000).to_u32()) { return false }
+    }
+    if desktop.exists(s.stop_path) {
+        let _ = desktop.remove(s.stop_path)
+        return false
+    }
+    true
+}
+
+fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings, bus: std.sync.Mutex<Exchange>) -> bool
+        needs { std.sys.Clock, std.sys.Fs, desktop.Audio, Tray, desktop.Shell } {
+    let monitor = Monitor {}
+    let observation = Observation {}
+    let next_default = std.perf.now_ns()+2000000000
+    let running = true
+    let name = "${route.input.name} → ${route.output.name}"
+    s.message = "Streaming · $name"
+    s.log.record(.Streaming(name))
+    loop {
+        let .Some(data) = s.settings() else { break }
+        if !data.same_route(initial) { break }
+        let now = std.perf.now_ns()
+        let changed = false
+        if data.input is .None && now >= next_default {
+            next_default = now+2000000000
+            changed = default_changed(route.input)
+        }
+        if changed || !route.devices.healthy() {
+            s.log.record(.Reconnecting)
+            s.message = "Reconnecting microphone"
+            break
+        }
+        let time = desktop.wall_ns()
+        let view = interests(s.dir,time)
+        let trial = desktop.audition(s.dir)
+        let ack: Option<desktop.Stamp> = .None
+        if trial is .Some(a) && a.active(data,time) {
+            a.apply(mut data)
+            ack = .Some(a.started)
+        }
+        let request = Request { controls: data.controls(), meters: view.waveform, spectrum: view.spectrum }
+        let snap = bus.with { mut e => e.snapshot(request) }
+        monitor.update(data,route.output,now)
+        observation.update(snap,view.spectrum,std.perf.now_ns())
+        let report = desktop.Status {
+            observed: desktop.Stamp {}
+            monitoring: monitor.devices.input != 0
+            monitor_error: monitor.error.clone()
+            audition: if snap.applied { ack } else { .None }
+            signal: if view.waveform { snap.history.signal(now) } else { desktop.Signal {} }
+            spectrum: observation.latest.clone()
+            peak: snap.history.high
+            missing_frames: desktop.Audio.counter(route.devices.output,desktop.MISSING)
+            dropped_frames: desktop.Audio.counter(route.devices.output,desktop.DROPPED)+
+                            desktop.Audio.counter(route.devices.input,desktop.DROPPED)
+        }
+        s.publish(view.any(),move report)
+        if !s.wait(view.any()) { running = false; break }
+    }
+    monitor.devices.close()
+    running
+}
+
+fn Supervisor.serve(mut s: Supervisor, route: Route, settings: desktop.Settings) -> bool
+        needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, desktop.Audio, Tray, desktop.Shell, mix.Kernels } {
+    let bus = std.sync.Mutex.new(Exchange { request: Request { controls: settings.controls() } })
+    let input = route.devices.input
+    let output = route.devices.output
+    let running = true
+    scope {
+        let worker = fork { process(input,output,bus) }
+        running = s.stream(route,settings,bus)
+        bus.with { mut e => e.request.stop = true }
+        std.tasks.Task.join_ok(move worker)
+    }
+    let _ = std.sync.Mutex.into_inner(move bus)
+    route.devices.close()
+    running
+}
+
+fn supervise(dir: str, stop_path: str) needs {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, desktop.Audio, Tray, desktop.Shell, mix.Kernels
+} {
+    let s = Supervisor { dir: dir.clone(), stop_path: stop_path.clone(), log: Log.open(dir), system_ja: desktop.Shell.japanese() != 0 }
+    defer Tray.close()
+    s.log.record(.Started(desktop.VERSION))
+    let _ = desktop.remove("$dir/status.json")
+    let retry = 0u64
+    let previous: Option<desktop.Settings> = .None
+    loop {
+        let current = s.settings()
+        if current is .Some(settings) {
+            if !(previous is .Some(old) && old.same_route(settings)) { retry = 0 }
+            if settings.output is .None && !std.os.windows() {
+                s.report(desktop.CHOOSE_OUTPUT)
+            } else if std.perf.now_ns() >= retry {
+                retry = std.perf.now_ns()+1000000000
+                match try connect(settings) {
+                    .Ok(route) => {
+                        if !s.serve(route,settings) { break }
+                        previous = .None
+                        continue
+                    }
+                    .Err(problem) => s.report(problem.message)
+                }
+            }
+        } else { s.report("Cannot read settings") }
+        previous = move current
+        let visible = interests(dir,desktop.wall_ns()).any()
+        s.publish(visible,desktop.Status { observed: desktop.Stamp {} })
+        if !s.wait(visible) { break }
+    }
+    let _ = desktop.remove("$dir/status.json")
+    s.log.record(.Stopped)
+}

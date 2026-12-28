@@ -1,0 +1,32 @@
+namespace engine
+fn run() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, desktop.Audio, mix.Kernels, desktop.Shell, Tray
+} fails { std.sys.IoError } {
+    let dir = desktop.data_dir()
+    if dir == "" { return 1 }
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.open("$dir/engine.lock",.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock,.ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return 0
+        std.sys.IoError { kind: .Other { code: 33 }, .. } => return 0
+        _ => ?
+    }
+    let pid = std.sys.Process.pid()
+    let stop_path = "$dir/stop-engine-$pid"
+    let _ = desktop.remove(stop_path)
+    if !std.os.windows() {
+        std.sys.Fs.truncate(lock,0)?
+        std.sys.Fs.write_all(lock,"$pid\n")?
+    }
+    if std.os.windows() && !desktop.atomic("$dir/engine.pid","$pid") { return 1 }
+    supervise(dir,stop_path)
+    if std.os.windows() { let _ = desktop.remove("$dir/engine.pid") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, desktop.Audio, mix.Kernels, desktop.Shell, Tray } {
+        try { run()? } catch { std.sys.IoError { .. } => 1 }
+    }
+}

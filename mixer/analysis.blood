@@ -1,0 +1,62 @@
+namespace orvia
+
+layer Files(clips: [Clip; 3], cancel: std.tasks.CancelToken): mix.Guide needs { Storage, std.tasks.Tasks } {
+    fn read(part: u64, frame: u64, mut stereo: [f32]) -> bool {
+        if part >= 3 || cancel.is_cancelled() { return false }
+        clips[part].read(frame,mut stereo)
+    }
+}
+
+@derive(Copy)
+enum Suggestion { Tone(mix.Tone), Limit(mix.Recommendation), Failed(mix.SampleError) }
+
+fn analyze(clips: [Clip; 3], mode: Setup, mono: bool, cancel: std.tasks.CancelToken) -> Suggestion
+        needs { Storage, mix.Kernels, std.tasks.Tasks } {
+    provide { Files(clips,cancel) } {
+        let room = clips[0].frames
+        let voice = clips[1].frames
+        if mode is .Tone {
+            match try mix.recommend_tone(room,voice) {
+                .Ok(tone) => .Tone(tone)
+                .Err(reason) => .Failed(reason)
+            }
+        } else {
+            match try mix.recommend_limit(room,voice,clips[2].frames,mono) {
+                .Ok(result) => .Limit(result)
+                .Err(reason) => .Failed(reason)
+            }
+        }
+    }
+}
+
+fn Panel.analysis_result(mut s: Panel, result: Suggestion) needs { desktop.Audio, Storage, std.sys.Clock, std.sys.Fs } {
+    match result {
+        .Failed(reason) => {
+            let error = match reason {
+                .Clipped => s.t("The microphone clipped. Lower its input level and try again.",
+                                "マイク入力が音割れしています。入力レベルを下げて録り直してください。")
+                .UnclearSpeech => if s.guide.kind is .Tone {
+                    s.t("Speech was too close to the room level. Record again.","声と環境音を区別できませんでした。録り直してください。")
+                } else {
+                    s.t("Two clear phrases are needed. Speak during both prompts and pause between them.",
+                        "声を2回確認できませんでした。画面の合図に合わせて話し、間を空けてください。")
+                }
+                .Incomplete => s.t("Recording was interrupted. Check the microphone and try again.",
+                                   "録音が途切れました。マイクを確認して録り直してください。")
+            }
+            s.failed(error)
+        }
+        .Tone(tone) => {
+            s.guide.tone = tone
+            s.guide.stage = .Ready
+            s.play_choice(true)
+        }
+        .Limit(rec) => {
+            for clip in mut s.guide.clips { clip.reset() }
+            s.guide.suggested = rec
+            s.guide.since = std.perf.now_ns()
+            s.guide.stage = .Opening
+            if !s.refresh_trial(s.guide.since) { s.failed(s.changed()) }
+        }
+    }
+}

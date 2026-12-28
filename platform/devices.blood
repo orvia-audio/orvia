@@ -1,0 +1,166 @@
+namespace desktop
+
+pub shareable extern service Audio {
+    fn list() -> u64 = "orvia_audio_list"
+    fn item(list: u64, i: u64, mut id: [u8], mut name: [u8], mut driver: [u8]) -> u32 = "orvia_audio_item"
+    fn free(list: u64) = "orvia_audio_list_free"
+    fn open(id: [u8], capture: u32, live: u32, monitor: u64) -> u64 = "orvia_audio_open"
+    fn close(stream: u64) = "orvia_audio_close"
+    fn pull(stream: u64, mut samples: [f32], wait: u32) -> u64 = "orvia_audio_pull"
+    fn push(stream: u64, samples: [f32]) -> u64 = "orvia_audio_push"
+    fn counter(stream: u64, which: u32) -> u64 = "orvia_audio_counter"
+}
+
+pub const HEALTHY: u32 = 0
+pub const MISSING: u32 = 1
+pub const DROPPED: u32 = 2
+pub const BUFFERED: u32 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Port { Input, Output, Receiver, Headphones }
+
+@derive(Eq)
+pub struct Device {
+    id: str
+    name: str
+    port: Port
+    preferred: bool = false
+    orvia: bool = false
+}
+
+pub fn backend() -> str {
+    if std.os.windows() { "wasapi:" }
+    else if std.os.macos() { "coreaudio:" }
+    else { "pulseaudio:" }
+}
+
+pub fn Device.open(d: Device, live: bool, monitor: u64) -> u64 needs { Audio } {
+    let raw = std.text.strip_prefix(d.id,backend()) ?? ""
+    if raw == "" { return 0 }
+    let capture = d.port is .Input | .Receiver
+    Audio.open(raw,if capture { 1 } else { 0 },if live { 1 } else { 0 },monitor)
+}
+
+fn matches_adapter(driver: str, name: str, expected: str) -> bool {
+    if driver != "" { driver == expected } else { name == expected || name.ends_with(" ($expected)") }
+}
+
+fn classify(os: std.os.Os, raw: str, name: str, driver: str, input: bool) -> Option<Port> {
+    let cable = match os {
+        .Windows => matches_adapter(driver,name,"Orvia Audio v1") ||
+                    matches_adapter(driver,name,"Virtual Audio Cable") ||
+                    matches_adapter(driver,name,"Elgato Virtual Audio")
+        .MacOs => raw == "BlackHole2ch_UID"
+        .Linux => {
+            if raw == "orvia_output" && !input { return .Some(.Output) }
+            if input && (raw == "orvia_microphone" || raw == "orvia_output.monitor") { return .Some(.Receiver) }
+            if raw.ends_with(".monitor") || raw == "orvia_microphone" || raw == "orvia_output" { return .None }
+            false
+        }
+        .Wasm => return .None
+    }
+    if input { .Some(if cable { .Receiver } else { .Input }) }
+    else { .Some(if cable { .Output } else { .Headphones }) }
+}
+
+pub fn c_text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b[..nul_index(b)])
+}
+
+pub fn devices() -> Vec<Device> needs { Audio } {
+    let list = Audio.list()
+    if list == 0 { return [] }
+    defer Audio.free(list)
+    let result = Vec.new<Device>()
+    let id = [0u8; 1024]
+    let name = [0u8; 1024]
+    let driver = [0u8; 512]
+    let i = 0u64
+    loop {
+        let flags = Audio.item(list,i,mut id,mut name,mut driver)
+        if flags == 0 { break }
+        i += 1
+        let raw = std.text.from_utf8_slice(id[..nul_index(id)]) ?? ""
+        if raw == "" { continue }
+        let label = c_text(name)
+        let adapter = c_text(driver)
+        let port = classify(std.os.target(),raw,label,adapter,flags & 2 != 0)
+        if port is .Some(p) {
+            let orvia = std.os.windows() && matches_adapter(adapter,label,"Orvia Audio v1")
+            result.push(Device { id: "${backend()}$raw", name: label, port: p, preferred: flags & 4 != 0, orvia })
+        }
+    }
+    result
+}
+
+fn nul_index(b: [u8]) -> u64 {
+    for i in 0..b.len() { if b[i] == 0 { return i } }
+    b.len()
+}
+
+@derive(Show)
+pub struct Unavailable { message: str }
+
+pub fn find(list: [Device], port: Port, selected: Option<str>) -> Device fails { Unavailable } {
+    for d in list {
+        if d.port != port { continue }
+        if selected is .Some(id) {
+            if d.id == id { return d.clone() }
+        } else if port is .Output {
+            if d.orvia { return d.clone() }
+        } else if d.preferred && !(port is .Receiver) { return d.clone() }
+    }
+    let message = match port {
+        .Input => if selected is .None { "No default microphone" } else { "Selected microphone is disconnected" }
+        .Output => if selected is .None { CHOOSE_OUTPUT } else { "Selected virtual output is disconnected" }
+        .Receiver => "Virtual microphone disconnected"
+        .Headphones => "Choose headphones or speakers"
+    }
+    fail Unavailable { message }
+}
+
+pub fn receiver(list: [Device], output: Device, selected: Option<str>) -> Device fails { Unavailable } {
+    if selected is .Some(_) { return find(list,.Receiver,selected)? }
+    let result: Option<Device> = .None
+    for d in list {
+        if !(d.port is .Receiver) { continue }
+        let matched = if output.id == "pulseaudio:orvia_output" {
+            d.id == "pulseaudio:orvia_microphone"
+        } else { d.id == output.id || d.name == output.name }
+        if !matched { continue }
+        if result is .Some(_) {
+            fail Unavailable { message: "Multiple matching virtual microphones. Select a recording endpoint in Devices" }
+        }
+        result = .Some(d.clone())
+    }
+    let .Some(value) = move result else {
+        fail Unavailable { message: "Choose the virtual microphone recording endpoint in Devices" }
+    }
+    value
+}
+
+test "restrict virtual devices by stable ID or exact adapter" {
+    assert classify(.MacOs,"BlackHole2ch_UID","renamed","",false) == Option.Some(Port.Output)
+    assert classify(.MacOs,"another","BlackHole 2ch","",false) == Option.Some(Port.Headphones)
+    assert classify(.Windows,"id","Output (Virtual Audio Cable)","",false) == Option.Some(Port.Output)
+    assert classify(.Windows,"id","Output (Virtual Audio Cable)","Audio",false) == Option.Some(Port.Headphones)
+    assert classify(.Windows,"id","音声","Elgato Virtual Audio",true) == Option.Some(Port.Receiver)
+    assert classify(.Linux,"speakers.monitor","monitor","",true) is .None
+    assert classify(.Linux,"orvia_output.monitor","monitor","",true) == Option.Some(Port.Receiver)
+}
+
+test "only a supported cable can receive the mix and its input cannot feed the microphone" {
+    let list: Vec<Device> = [
+        Device { id: "out", name: "Speakers", port: .Headphones, preferred: true },
+        Device { id: "cable", name: "Virtual", port: .Output },
+        Device { id: "a", name: "Virtual", port: .Receiver, preferred: true },
+        Device { id: "b", name: "Virtual", port: .Receiver }
+    ]
+    assert (try find(list.view_of(),.Output,.Some("out"))) is .Err(_)
+    assert (try find(list.view_of(),.Input,.None)) is .Err(_)
+    assert (try find(list.view_of(),.Input,.Some("b"))) is .Err(_)
+    assert (try find(list.view_of(),.Output,.None)) is .Err(_)
+    assert (try receiver(list.view_of(),list[1],.None)) is .Err(_)
+    let d = receiver(list.view_of(),list[1],.Some("a"))?
+    assert d.id == "a"
+}

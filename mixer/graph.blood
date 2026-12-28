@@ -1,0 +1,212 @@
+namespace orvia
+
+const BEFORE: u32 = 0xb2d3dd
+const AFTER: u32 = 0xffaa82
+const GRID: u32 = 0x495253
+
+fn decimal(value: f32) -> str {
+    let n = (value.abs()*10.0).round().to_u64()
+    let sign = if value < 0.0 { "-" } else { "" }
+    "$sign${n/10}.${n%10}"
+}
+
+fn state_label(s: Panel) -> str {
+    let .Some(report) = s.status else { return s.t("Connecting","接続中") }
+    if s.streaming() { return s.t("Live","出力中") }
+    if std.text.find_sub_in(report.message,0,report.message.len(),"Choose a virtual output") is .Some(_) {
+        return s.t("Select an output in Devices","デバイス画面で出力を選択")
+    }
+    if std.text.find_sub_in(report.message,0,report.message.len(),"disconnected") is .Some(_) {
+        return s.t("Device disconnected","デバイス未接続")
+    }
+    s.t("Check audio devices","デバイスを確認")
+}
+
+fn graph_state(s: Panel) -> str {
+    if s.status is .Some(report) && s.streaming() && report.version != s.version {
+        if (s.spectrum && report.spectrum is .None) || (!s.spectrum && report.signal.peaks.len() == 0) {
+            return s.t("Restart engine in Preferences","設定でエンジンを再起動")
+        }
+    }
+    state_label(s)
+}
+
+fn tab(s: Panel, mut v: ui.View<Msg>, spectrum: bool, label: str) {
+    let active = s.spectrum == spectrum
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if active { 0x414c4c } else { PANEL }))
+        hover_bg: .Some(rgb(0x3e4747)), radius: 5.0, border_w: 1.0,
+        border: .Some(rgb(if active { 0x76817f } else { PANEL }))
+    })
+    v.row("tab-$spectrum",ui.Box { w: .Hug, h: .Fixed(24.0), pad: ui.Insets.xy(9.0,0.0), align: .Center, style }) { mut r =>
+        text(mut r,"name",label,14.0,if active { WHITE } else { QUIET })
+    }
+    v.on_click(.Graph(spectrum))
+    v.describe_click_label(label)
+}
+
+fn legend(mut v: ui.View<Msg>, key: str, color: u32, label: str) {
+    v.row(key,ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut r =>
+        let style = fill(mut r,color,4.0)
+        r.rect("bullet",ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style })
+        text(mut r,"title",label,12.0,WHITE)
+    }
+}
+
+fn grid(mut c: ui.canvas.Ctx, width: f32, spectrum: bool) {
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(GRID) }
+    for y in [0.5f32,30.5f32,61.5f32] {
+        c.line(point(0.0,y,1.0),point(width,y,1.0),st)
+    }
+    if spectrum {
+        for i in 0..4 {
+            let x = 0.5+(width-1.0)*i.to_f32()/3.0
+            c.line(point(x,0.0,1.0),point(x,62.0,1.0),st)
+        }
+    }
+}
+
+fn trace(mut c: ui.canvas.Ctx, chart: desktop.Signal, width: f32, channel: u64, area: bool) {
+    let n = chart.peaks.len()
+    let dx = width/200.0
+    let st = ui.canvas.StrokeStyle {
+        width: if area { dx+0.1 } else if channel == 0 { 2.5 } else { 1.5 }
+        ink: rgb(if area { 0x384243 } else if channel == 0 { BEFORE } else { AFTER })
+    }
+    let previous = point(0.0,0.0,1.0)
+    for i in 0..n {
+        let x = (200-n+i).to_f32()*dx
+        let y = 61.0-chart.peaks[i][channel].to_f32().min(60.0)
+        let p = point(x,y,1.0)
+        if area { c.line(p,point(x,61.0,1.0),st) }
+        else if i > 0 { c.line(previous,p,st) }
+        previous = p
+    }
+}
+
+fn waveform(s: Panel, mut v: ui.View<Msg>, width: f32, data: desktop.Signal, peak: f32) {
+    let filtered = s.prefs.suppress_noise
+    v.row("legend",line(18.0)) { mut r =>
+        legend(mut r,"in",BEFORE,if filtered { s.t("Before","抑制前") } else { s.t("Input","入力") })
+        if filtered { legend(mut r,"after",AFTER,s.t("After","抑制後")) }
+        gap(mut r)
+        text(mut r,"scale",s.t("2 s   ·   −60 to 0 dBFS","2 秒   ·   −60 ～ 0 dBFS"),12.0,QUIET)
+    }
+    v.stack("chart",ui.Box.fixed(width,62.0)) { mut b =>
+        let size = ui.Size { w: width, h: 62.0 }
+        b.canvas("area",size) { mut c, _ =>
+            grid(mut c,width,false)
+            trace(mut c,data,width,0,true)
+        }
+        b.canvas("before",size) { mut c, _ => trace(mut c,data,width,0,false) }
+        if filtered { b.canvas("after",size) { mut c, _ => trace(mut c,data,width,1,false) } }
+    }
+    v.row("readings",line(23.0)) { mut r =>
+        if filtered {
+            let db = if data.attenuation_db is .Some(x) { "${decimal(x)} dB" } else { "—" }
+            let label = s.t("Pre-gain attenuation","ゲイン適用前の減衰量")
+            text(mut r,"reduction","$label  $db",14.0,WHITE)
+        }
+        gap(mut r)
+        let db = if peak > 0.00001 { decimal(20.0*peak.log10()) } else { "−∞" }
+        let label = s.t("Output","出力")
+        text(mut r,"out","$label  $db dBFS",14.0,WHITE)
+    }
+}
+
+fn reading(s: Panel, data: Option<mix.Spectrum>) -> str {
+    let peak = s.t("Peak","ピーク")
+    if data is .Some(spec) {
+        if s.band is .Some(i) && i < spec.bands.len() {
+            let hz = mix.frequency((i.to_f32()+0.5)/72.0).round().to_u64()
+            let db = spec.bands[i].to_i32()-80
+            let prefix = if spec.bands[i] == 0 { "≤ " } else { "" }
+            return "$hz Hz  ·  $prefix$db dBFS"
+        }
+        if spec.peak_hz is .Some(hz) { return "$peak  $hz Hz" }
+    } else if s.streaming() { return s.t("Waiting for spectrum","スペクトル待機中") }
+    "$peak  —"
+}
+
+fn bars(s: Panel, mut v: ui.View<Msg>, width: f32, data: Option<mix.Spectrum>) {
+    v.row("legend",line(18.0)) { mut r =>
+        legend(mut r,"mix",LIGHT,s.t("Output mix","ミックス出力"))
+        text(mut r,"scale","−80 … 0 dBFS",12.0,QUIET)
+        gap(mut r)
+        text(mut r,"inspect",reading(s,data),12.0,WHITE)
+    }
+    let band = s.band
+    let selected = band ?? 36
+    v.stack("bars",ui.Box.fixed(width,62.0)) { mut b =>
+        b.canvas("bands",ui.Size { w: width, h: 62.0 }) { mut c, _ =>
+            grid(mut c,width,true)
+            let step = width/72.0
+            if data is .Some(spec) {
+                for i in 0..spec.bands.len() {
+                    let x = (i.to_f32()+0.5)*step-0.5
+                    let height = 62.0*(spec.bands[i].to_f32()/80.0).min(1.0)
+                    let highlight = band == Option.Some(i)
+                    if highlight {
+                        c.line(point(x,0.0,1.0),point(x,62.0,1.0),ui.canvas.StrokeStyle { width: step, ink: rgb(0x535f60) })
+                    }
+                    if height > 0.0 {
+                        let st = ui.canvas.StrokeStyle { width: (step-1.0).max(1.0), ink: rgb(if highlight { WHITE } else { LIGHT }) }
+                        c.line(point(x,62.0-height,1.0),point(x,62.0,1.0),st)
+                    }
+                }
+            }
+        }
+    }
+    v.on_click(.Inspect(selected))
+    v.describe_click_label(s.t("Inspect spectrum","スペクトルを確認"))
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        if ev.kind is .Move || ev.kind is .Down { .. } {
+            let i = (72.0*(ev.x-ev.rect.x)/ev.rect.w.max(1.0)).clamp(0.0,71.0).to_u64()
+            if band != Option.Some(i) { return .Send(.Inspect(i)) }
+        }
+        if ev.kind is .Leave | .Blur | .Cancel { return .Send(.Leave) }
+        .Pass
+    })
+    v.on_key(.Home,ui.Mods {},.Inspect(0))
+    v.on_key(.End,ui.Mods {},.Inspect(71))
+    v.on_key(.Left,ui.Mods {},.Inspect(if selected > 0 { selected-1 } else { 0 }))
+    v.on_key(.Right,ui.Mods {},.Inspect(std.num.min(71,selected+1)))
+    v.on_key(.Escape,ui.Mods {},.Leave)
+    v.row("axis",line(23.0)) { mut r =>
+        for i in 0..4 {
+            if i > 0 { r.spacer("space-$i",.Fill,.Fixed(1.0)) }
+            let label = match i { 0 => "20 Hz", 1 => "200 Hz", 2 => "2 kHz", _ => "20 kHz" }
+            text(mut r,"$i",label,12.0,QUIET)
+        }
+    }
+}
+
+fn graph(s: Panel, mut cards: ui.View<Msg>, width: f32) {
+    let dark = fill(mut cards,PANEL,12.0)
+    let state = graph_state(s)
+    let separate = width < 550.0 && state.len() > 14
+    let height = if separate { 210.0f32 } else { 184.0f32 }
+    cards.col("history",ui.Box { h: .Fixed(height), gap: 8.0, pad: ui.Insets.all(16.0), style: dark }) { mut b =>
+        b.row("tabs",ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut r =>
+            icon(mut r,.Wave,20.0,LIGHT)
+            tab(s,mut r,false,s.t("Signal history","信号の推移"))
+            tab(s,mut r,true,s.t("Spectrum","スペクトル"))
+            gap(mut r)
+            if !separate { text(mut r,"state",state,14.0,LIGHT) }
+        }
+        if separate { text(mut b,"state",state,14.0,LIGHT) }
+        if s.status is .Some(status) && s.streaming() {
+            if s.spectrum { bars(s,mut b,width-32.0,status.spectrum) }
+            else { waveform(s,mut b,width-32.0,status.signal,status.peak) }
+        } else if s.spectrum { bars(s,mut b,width-32.0,.None) }
+        else { waveform(s,mut b,width-32.0,desktop.Signal {},0.0) }
+    }
+}
+
+test "round dB labels to tenths and read the frequency at the centre of a band" {
+    assert decimal(20.0f32*0.125f32.log10()) == "-18.1"
+    let spec = mix.Spectrum {}
+    spec.bands[32] = 67
+    let panel = Panel { dir: "", band: .Some(32) }
+    assert reading(panel,.Some(spec)) == "452 Hz  ·  -13 dBFS"
+}

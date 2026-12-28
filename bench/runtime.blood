@@ -1,0 +1,82 @@
+namespace measure
+
+// Keep the synthetic workloads available without an audio device or a file.
+fn signal(mirrored: bool) -> Vec<[f32; 960]> {
+    let samples = Vec.with_capacity<[f32; 960]>(1200)
+    let seed = 19u64
+    for block in 0..1200 {
+        let x = [0.0f32; 960]
+        for j in 0..480 {
+            seed = (seed*1664525+1013904223) & 0xffffffff
+            let state = if seed >= 2147483648 { seed.to_i64()-4294967296 } else { seed.to_i64() }
+            let i = block*480+j
+            let v = 0.13*(i.to_f32()*0.055).sin()+state.to_f32()*0.015/2147483648.0
+            x[j*2] = v
+            x[j*2+1] = if mirrored { v } else { v*0.7 }
+        }
+        samples.push(x)
+    }
+    samples
+}
+
+priv layer Synthetic(move samples: Vec<[f32; 960]>): mix.Guide {
+    fn read(part: u64, frame: u64, mut stereo: [f32]) -> bool {
+        if frame/480 >= samples.len() || frame%480 != 0 || stereo.len() != 960 { return false }
+        let row = samples[frame/480]
+        let scale = if part == 0 { 0.01f32 } else { 1.0 }
+        for i in 0..960 { stereo[i] = row[i]*scale }
+        true
+    }
+}
+
+fn cost(name: str) -> u8 needs { mix.Kernels, std.sys.Stdio } fails { std.sys.IoError } {
+    let mono = name == "mono-input"
+    let mirrored = mono || name == "mirrored-input"
+    let suppress = mirrored || name == "stereo-input"
+    let quiet = name == "quiet-low-cut"
+    if !suppress && !quiet && name != "bypass" && name != "quiet-compressor" && name != "calibration" {
+        std.sys.Stdio.eprintln("Unknown workload")
+        return 2
+    }
+    let samples = signal(mirrored)
+    if name == "calibration" {
+        provide { Synthetic(move samples) } {
+            let start = std.perf.now_ns()
+            match try mix.recommend_limit(96000,576000,576000,false) {
+                .Ok(r) => {
+                    let ns = std.perf.now_ns()-start
+                    std.sys.Stdio.write_out("$ns ${r.limit_db} ${r.onset_loss_db} ${r.room_reduction_db}\n")?
+                    return 0
+                }
+                .Err(reason) => { std.sys.Stdio.eprintln("Calibration failed ($reason)"); return 1 }
+            }
+        }
+    }
+    let p = mix.Processor.new(mix.Controls {
+        method: if suppress { .DeepFilterNet3 } else { .Off }, average: mono
+        tone: mix.Tone {
+            low_cut_hz: if quiet { 80 } else { 0 }
+            compressor_ratio: if name == "quiet-compressor" { 2 } else { 1 }
+        }
+    })
+    let iterations = if suppress { 1600u64 } else { 80000u64 }
+    let times = Vec.with_capacity<u64>(iterations)
+    for i in 0..iterations {
+        let block = if quiet && i > 0 { [0.0f32; 960] } else { samples[i%1200] }
+        let start = std.perf.now_ns()
+        let _ = p.process(mut block,false)
+        let elapsed = std.perf.now_ns()-start
+        // Observe all output samples outside the measurement.
+        for v in block { let _ = v.black_box() }
+        if i >= 100 { times.push(elapsed) }
+    }
+    report(mut times)?
+    0
+}
+
+fn report(mut elapsed: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if elapsed.len() != 0 {
+        elapsed.sort_unstable()
+        std.sys.Stdio.write_out("${elapsed[elapsed.len()/2]} ${elapsed[elapsed.len()*99/100]}\n")?
+    }
+}

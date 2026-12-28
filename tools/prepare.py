@@ -1,0 +1,86 @@
+"""Prepare pinned native dependencies and optionally a local Blood toolchain."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = "0.0.25"
+TOOLCHAINS = {
+    "win32": ("windows-x86_64.zip", "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"),
+    "linux": ("linux-x86_64.tar.gz", "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"),
+    "darwin": ("macos-arm64.tar.gz", "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"),
+}
+MINIAUDIO = (
+    "https://raw.githubusercontent.com/mackron/miniaudio/"
+    "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/miniaudio.h",
+    "6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e",
+)
+WGPU = (
+    "https://github.com/gfx-rs/wgpu-native/releases/download/"
+    "v29.0.1.1/wgpu-linux-x86_64-release.zip",
+    "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a",
+)
+
+
+def fetch(artifact, destination):
+    url, expected = artifact
+
+    def digest(path):
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    if destination.is_file() and digest(destination) == expected:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        payload = Path(tmp, "payload")
+        with urllib.request.urlopen(url, timeout=90) as response, payload.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        if digest(payload) != expected:
+            raise SystemExit(f"Digest mismatch for {url}")
+        payload.replace(destination)
+
+
+def toolchain():
+    suffix, expected = TOOLCHAINS[sys.platform]
+    name = f"blood-{VERSION}-{suffix}"
+    url = f"https://github.com/anomalyco/blood/releases/download/v{VERSION}/{name}"
+    archive = ROOT / "target" / name
+    fetch((url, expected), archive)
+    install = ROOT / "target/blood"
+    install.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-xf", archive, "-C", install], check=True)
+    binary = install / ("bin/blood.exe" if sys.platform == "win32" else "blood")
+    subprocess.run([binary, "--version"], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wgpu", action="store_true", help="Stage Linux x86-64 headers and library in target/wgpu")
+    parser.add_argument("--compiler", action="store_true", help="Unpack the host compiler under target/blood")
+    args = parser.parse_args()
+    if args.compiler:
+        toolchain()
+    if sys.platform in ("win32", "darwin"):
+        fetch(MINIAUDIO, ROOT / "platform/vendor/miniaudio.h")
+    if args.wgpu:
+        archive = ROOT / "target/wgpu-linux-x86_64-release.zip"
+        fetch(WGPU, archive)
+        with zipfile.ZipFile(archive) as package:
+            for entry in ("include/webgpu/webgpu.h", "include/webgpu/wgpu.h"):
+                package.extract(entry, ROOT / "target/wgpu")
+            # Keep the import directory distinct from previous shared builds.
+            package.extract("lib/libwgpu_native.a", ROOT / "target/wgpu/static")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,78 @@
+namespace orvia
+
+// Keep the two seconds around the loudest 10 ms of room sound. A listener
+// can wait for a vibration before continuing, without recording the entire
+// wait to disk. The final, partial block participates in the comparison.
+const EXCERPT: u64 = 2*mix.RATE
+
+struct Room {
+    ring: Vec<f32> = []
+    best: Vec<f32> = []
+    seen: u64 = 0
+    wanted: u64 = 0
+    energy: f32 = 0.0
+    maximum: f32 = 0.0
+}
+
+fn Room.remember(mut r: Room) {
+    let n = std.num.min(r.seen,EXCERPT)
+    if r.best.len() != 2*n { r.best = Vec.filled(2*n,0.0f32) }
+    for i in 0..n {
+        let at = (r.seen-n+i)%EXCERPT
+        r.best[2*i] = r.ring[2*at]
+        r.best[2*i+1] = r.ring[2*at+1]
+    }
+    r.wanted = 0
+}
+
+fn Room.collect(mut r: Room, samples: [f32]) {
+    if r.ring.len() == 0 { r.ring = Vec.filled(2*EXCERPT,0.0f32) }
+    for i in 0..samples.len()/2 {
+        let at = r.seen%EXCERPT
+        for ch in 0..2 {
+            let value = samples[2*i+ch]
+            r.ring[2*at+ch] = value
+            r.energy += value*value
+        }
+        r.seen += 1
+        if r.seen%mix.BLOCK == 0 {
+            // On a tie, keep the latest peak, including a silent room.
+            if r.energy >= r.maximum {
+                r.maximum = r.energy
+                r.wanted = std.num.max(EXCERPT,r.seen-mix.BLOCK+mix.RATE)
+            }
+            r.energy = 0.0
+        }
+        if r.seen == r.wanted { r.remember() }
+    }
+}
+
+fn Room.finish(mut r: Room) {
+    if r.wanted != 0 || (r.seen%mix.BLOCK != 0 && r.energy >= r.maximum) { r.remember() }
+    r.ring = []
+}
+
+test "room excerpts include both edges, the latest tied peak and a partial final block" {
+    let end = 5*mix.RATE
+    let cases: [[u64; 4]; 6] = [
+        [100,0,0,0], [end,0,0,0], [end,2*mix.RATE,2*mix.RATE,mix.RATE],
+        [end,0,4*mix.RATE,3*mix.RATE], [end,mix.RATE,3*mix.RATE,2*mix.RATE],
+        [end+211,0,end,3*mix.RATE+211]
+    ]
+    for c in cases {
+        let room = Room {}
+        let raw = Vec.filled(2*c[0],0.0f32)
+        raw[2*c[1]] = -1.0
+        raw[2*c[2]] = 1.0
+        let position = 0u64
+        while position < c[0] {
+            let next = std.num.min(position+1007,c[0])
+            room.collect(raw.slice(2*position,2*next))
+            position = next
+        }
+        room.finish()
+        assert room.seen == c[0] && room.ring.len() == 0
+        assert room.best.len() == 2*std.num.min(c[0],EXCERPT)
+        for i in 0..room.best.len() { assert room.best[i] == raw[2*c[3]+i] }
+    }
+}

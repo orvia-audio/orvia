@@ -1,0 +1,131 @@
+namespace orvia
+
+fn note(mut v: ui.View<Msg>, key: str, label: str) {
+    let style = font(mut v,14.0,MUTED,label)
+    v.text_box(key,label,.Fill,.Hug,style)
+}
+
+fn back(s: Panel, mut v: ui.View<Msg>) {
+    button(mut v,"back",s.t("Back to mixer","ミキサーに戻る"),.None,false,.Back)
+}
+
+fn apply_button(s: Panel, mut v: ui.View<Msg>) {
+    button(mut v,"apply",s.t("Apply settings","適用する"),.Some(.Check),true,.Apply)
+}
+
+fn limit_result(s: Panel, mut v: ui.View<Msg>) {
+    let rec = s.guide.suggested
+    v.row("limit",line(32.0)) { mut r =>
+        text(mut r,"label",s.t("Recommended limit","おすすめの抑制上限"),16.0,INK)
+        gap(mut r)
+        text(mut r,"value",Slider.Limit.display(s,rec.limit_db),20.0,INK)
+    }
+    let onset = s.t("Phrase onset loss","声の出だしの減衰")
+    let room = s.t("Room noise reduction","環境音の低減")
+    note(mut v,"details","$onset ${decimal(rec.onset_loss_db)} dB   ·   $room ${decimal(rec.room_reduction_db)} dB")
+    v.row("device",line(26.0)) { mut r =>
+        heading(mut r,.Headphones,s.t("Virtual mic playback","仮想マイクの録音を再生"))
+    }
+    picker(s,mut v,.Speaker)
+    v.row("apply",line(44.0)) { mut r =>
+        let label = if s.player.active() { s.t("Stop preview","プレビューを停止") }
+            else { s.t("Replay preview","もう一度聴く") }
+        let icon = if s.player.active() { Glyph.Stop } else { Glyph.Play }
+        button(mut r,"preview",label,.Some(icon),false,.Play(true))
+        apply_button(s,mut r)
+    }
+}
+
+fn adjust_view(s: Panel, mut v: ui.View<Msg>) {
+    v.row("navigation",line(37.0)) { mut r =>
+        back(s,mut r)
+        if s.guide.stage is .Ready | .Failed && s.prefs.method() is .DeepFilterNet3 {
+            button(mut r,"retake",s.t("Retake","録り直す"),.Some(.Adjust),false,.Adjust)
+        }
+    }
+    card(mut v,"adjustment",12.0) { mut b =>
+        b.row("title",line(26.0)) { mut r => heading(mut r,.Adjust,s.t("Auto adjust","自動調節")) }
+        match s.guide.stage {
+            .Room => {
+                note(mut b,"source",device_label(s,.Microphone))
+                text(mut b,"instruction",s.t("Stay quiet while Orvia samples the room",
+                     "環境音を測っています。少し静かにしてください"),18.0,INK)
+                note(mut b,"hint",s.t("Speak at your usual distance when the numbers appear.",
+                    "数字が表示されたら、普段の距離で話してください。"))
+            }
+            .Pause | .Read => {
+                let label = s.t("Microphone reading","マイクで読み上げ")
+                note(mut b,"phrase","$label ${s.guide.phrase} / 2")
+                speech_prompt(s,mut b,s.guide.stage is .Read && s.capture.reader.ready())
+            }
+            .Analyzing => note(mut b,"analysis",s.t("Analyzing voice and room noise…","声と環境音を解析中…"))
+            .Opening | .Intro => note(mut b,"opening",s.t("Preparing the virtual microphone…","仮想マイクを準備中…"))
+            .Preview => speech_prompt(s,mut b,s.capture.reader.ready())
+            .Restoring => note(mut b,"restoring",s.t("Preparing playback…","録音を再生します…"))
+            .Ready => limit_result(s,mut b)
+            .Failed => note(mut b,"problem",s.guide.failure)
+        }
+    }
+}
+
+fn tone_result(s: Panel, mut b: ui.View<Msg>) {
+    b.row("title",line(26.0)) { mut r => heading(mut r,.Adjust,s.t("Recommended settings","おすすめの設定")) }
+    let prefs = s.guide.baseline.clone()
+    prefs.set_tone(s.guide.tone)
+    b.col("values",ui.Box.col(0.0)) { mut table =>
+        for which in [Slider.LowCut,Slider.Gain,Slider.Ratio] {
+            table.col("$which",ui.Box.col(0.0)) { mut field =>
+                field.row("pair",line(46.0)) { mut r =>
+                    text(mut r,"name",which.label(s),16.0,INK)
+                    gap(mut r)
+                    text(mut r,"before",which.display(s,which.value(s.guide.baseline)),14.0,MUTED)
+                    text(mut r,"arrow","→",14.0,MUTED)
+                    text(mut r,"after",which.display(s,which.value(prefs)),16.0,INK)
+                }
+                rule(mut field,BORDER)
+            }
+        }
+    }
+    b.row("compare",line(37.0)) { mut r =>
+        button(mut r,"before",s.t("Current","現在の音"),.Some(.Play),s.player.active() && !s.player.recommended,.Play(false))
+        button(mut r,"after",s.t("Recommended","おすすめの音"),.Some(.Play),
+               (s.player.active() && s.player.recommended) || s.fixture == "tone-playing",.Play(true))
+    }
+    b.row("apply",line(44.0)) { mut r => apply_button(s,mut r) }
+}
+
+fn tone_view(s: Panel, mut v: ui.View<Msg>) {
+    card(mut v,"setup",12.0) { mut b =>
+        let stage = if s.guide.stage is .Room && s.capture.duration() < 0.5 { Step.Opening } else { s.guide.stage }
+        match stage {
+            .Intro => {
+                b.row("title",ui.Box.row(8.0)) { mut r =>
+                    heading(mut r,.Mic,s.t("Record the room, then read a few numbers aloud.",
+                            "周囲の音を録ったあと、表示された数字を読み上げてください。"))
+                }
+                button(mut b,"start",s.t("Start recording","録音を始める"),.None,true,.Continue)
+            }
+            .Opening => note(mut b,"opening",s.t("Preparing the virtual microphone…","仮想マイクを準備中…"))
+            .Room => {
+                b.row("title",line(26.0)) { mut r =>
+                    heading(mut r,.Wave,s.t("Stay quiet for two seconds.","声を出さずに2秒待ってください"))
+                }
+                note(mut b,"tip",s.t("To include desk vibrations, tap your desk once with your finger.",
+                                      "机の振動も録りたいときは、机を指で軽く一度たたいてください。"))
+                button(mut b,"continue",s.t("Continue to reading","読み上げに進む"),.None,true,.Continue)
+            }
+            .Read => speech_prompt(s,mut b,s.capture.reader.ready())
+            .Analyzing => note(mut b,"analysis",s.t("Analyzing your room and voice…","環境音と声を解析中…"))
+            .Ready => tone_result(s,mut b)
+            .Failed => {
+                b.row("title",line(26.0)) { mut r =>
+                    heading(mut r,.Alert,s.t("Recording unavailable","録音を確認できませんでした"))
+                }
+                note(mut b,"problem",s.guide.failure)
+                button(mut b,"retry",s.t("Try again","録り直す"),.None,true,.Continue)
+            }
+            _ => ()
+        }
+    }
+    back(s,mut v)
+}

@@ -1,0 +1,141 @@
+namespace mix
+
+@derive(Copy, Eq, Show)
+pub enum Method { Off, DeepFilterNet3, RnNoise, WebRtc }
+
+@derive(Copy, Eq)
+pub struct Controls {
+    method: Method = .DeepFilterNet3
+    average: bool = false
+    limit_db: u16 = 100
+    tone: Tone = Tone {}
+}
+
+@derive(Copy, Eq)
+pub struct Meter {
+    peak: f32 = 0.0
+    power: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Levels {
+    before: Meter = Meter {}
+    after: Meter = Meter {}
+    output: f32 = 0.0
+}
+
+pub fn meter(x: [f32]) -> Meter {
+    let high = 0.0f32
+    let energy = 0.0f32
+    for sample in x {
+        high = louder(high,sample)
+        energy += sample*sample
+    }
+    Meter { peak: high, power: energy / x.len().to_f32() }
+}
+
+enum Filter { Off, Deep(Box<DeepFilter>), Rn(Box<RnNoise>), Web(Box<WebRtc>) }
+
+pub struct Processor {
+    controls: Controls
+    filter: Filter
+    tone: Dynamics
+    linked: bool
+    delay: u64
+    queue: [Meter; 3] = [Meter {}; 3]
+    head: u64 = 0
+}
+
+/// Allocate and plan the filters before audio starts. Use average for mono devices.
+pub fn Processor.new(controls: Controls) -> Processor needs { Kernels } {
+    let filter: Filter = match controls.method {
+        .Off => .Off
+        .DeepFilterNet3 => .Deep(Box.new(DeepFilter.new(controls.limit_db)))
+        .RnNoise => .Rn(Box.new(RnNoise.new()))
+        .WebRtc => .Web(Box.new(WebRtc { fft: WebFourier.new() }))
+    }
+    let delay = if controls.method is .Off { 0u64 } else if controls.method is .DeepFilterNet3 { 3u64 } else { 1u64 }
+    Processor { controls, filter, tone: Dynamics.new(controls.tone), linked: !controls.average, delay }
+}
+
+/// Update the tone and suppression strength without clearing model history.
+pub fn Processor.adjust(mut p: Processor, tone: Tone, limit_db: u16) {
+    p.tone.configure(tone)
+    p.controls.tone = tone
+    p.controls.limit_db = limit_db
+}
+
+@inline fn normalized(x: f32) -> f32 {
+    if x.is_finite() { x.clamp(-1.0,1.0) } else { 0.0 }
+}
+
+fn Processor.suppress(mut p: Processor, mut frames: [f32]) needs { Kernels } {
+    let l = [0.0f32; 480]
+    let r = [0.0f32; 480]
+    let mismatch = 0u32
+    for i in 0..480 {
+        l[i] = frames[2*i]
+        r[i] = frames[2*i+1]
+        mismatch = mismatch | (l[i].to_bits() ^ r[i].to_bits())
+    }
+    // After the first difference equal inputs no longer imply equal histories.
+    let split = p.linked && mismatch != 0
+    if split { p.linked = false }
+    let stereo = !p.controls.average && !p.linked
+    p.filter = match move p.filter {
+        .Off => .Off
+        .Web(boxed) => {
+            let state = boxed.view_of_mut()
+            state[0].process(mut l, mut r, stereo, split)
+            .Web(move boxed)
+        }
+        .Rn(boxed) => {
+            let state = boxed.view_of_mut()
+            state[0].process(mut l, mut r, stereo, split)
+            .Rn(move boxed)
+        }
+        .Deep(boxed) => {
+            let state = boxed.view_of_mut()
+            state[0].process(mut l, mut r, stereo, split, p.controls.limit_db)
+            .Deep(move boxed)
+        }
+    }
+    for i in 0..480 {
+        frames[2*i] = l[i]
+        frames[2*i+1] = if stereo { r[i] } else { l[i] }
+    }
+}
+
+/// Process exactly 480 interleaved stereo frames. The meters straddle
+/// suppression, before gain. Keep the input delay line live between observers.
+pub fn Processor.process(mut p: Processor, mut frames: [f32], observe: bool) -> Levels needs { Kernels } {
+    assert frames.len() == BLOCK*2
+    if p.controls.average {
+        for i in 0..480 {
+            let x = (normalized(frames[2*i])+normalized(frames[2*i+1]))*0.5
+            frames[2*i] = x
+            frames[2*i+1] = x
+        }
+    } else {
+        for sample in mut frames { sample = normalized(sample) }
+    }
+    let input = if observe || p.delay != 0 { meter(frames) } else { Meter {} }
+    let before = input
+    let after = if observe { input } else { Meter {} }
+    if p.delay != 0 {
+        p.suppress(mut frames)
+        before = p.queue[p.head]
+        p.queue[p.head] = input
+        p.head = (p.head+1)%p.delay
+        if observe { after = meter(frames) }
+    }
+    let output = if p.tone.bypassed() {
+        // Suppression can exceed full scale. Levels are measured before
+        // clipping, while the output peak must follow the emitted PCM.
+        if p.delay != 0 && (!observe || after.peak > 1.0) {
+            for v in mut frames { v = v.clamp(-1.0,1.0) }
+        }
+        after.peak.min(1.0)
+    } else { p.tone.process(mut frames, p.controls.average, observe) }
+    Levels { before, after, output }
+}

@@ -67,6 +67,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     (state / "settings.json").write_text(json.dumps({
         "input": "pulseaudio:test_microphone", "output": "pulseaudio:orvia_output",
         "gain_percent": 100, "suppress_noise": False, "monitor": "pulseaudio:test_headphones",
+        "check_updates_automatically": False,
     }))
     (state / "observe").touch()
     wait_for(lambda: status.exists() and "Streaming" in json.loads(status.read_text())["message"],
@@ -163,6 +164,61 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     wait_for(lambda: not status.exists(), "The hidden mixer kept its observer active", timeout=10)
     run("xdotool", "windowmap", "--sync", window)
     wait_for(waveform_visible, "The restored mixer did not resume waveform observation", timeout=4)
+    # Exercise the real input bindings as well as the settings file protocol.
+    run("xdotool", "windowfocus", "--sync", window)
+    settings_path = state / "settings.json"
+
+    def click(x, y):
+        run("xdotool", "mousemove", "--window", window, str(x), str(y), "click", "1")
+
+    def expect_setting(key, expected):
+        def changed():
+            return json.loads(settings_path.read_text()).get(key) == expected
+        try:
+            wait_for(changed, f"Expected {key} = {expected}", timeout=5)
+        except RuntimeError:
+            print("Saved settings:", settings_path.read_text())
+            raise
+
+    click(386, 97)
+    wait_for(lambda: status.exists() and json.loads(status.read_text()).get("spectrum"),
+             "The spectrum tab did not request bands")
+    click(277, 97)
+    wait_for(waveform_visible, "The history tab did not resume waveform data")
+    run("xdotool", "mousemove", "--window", window, "522", "501", "mousedown", "1",
+        "sleep", "0.1", "mousemove", "--window", window, "622", "501",
+        "sleep", "0.1", "mouseup", "1")
+    expect_setting("gain_percent", 150)
+    for key, percent in [("Left", 149), ("shift+Right", 159), ("Home", 0), ("End", 200)]:
+        run("xdotool", "key", key)
+        expect_setting("gain_percent", percent)
+    click(522, 501)
+    expect_setting("gain_percent", 100)
+    for x, name in [(662, "rnnoise"), (755, "webrtc"), (537, "deepfilternet3")]:
+        click(x, 296)
+        expect_setting("suppress_noise", True)
+        expect_setting("noise_method", name)
+    click(447, 296)
+    expect_setting("suppress_noise", False)
+    click(752, 350)
+    expect_setting("mixing", "average")
+    click(675, 350)
+    expect_setting("mixing", "stereo")
+    click(65, 150)
+    time.sleep(.3)
+    click(294, 146)
+    run("xdotool", "key", "--delay", "180", "Home", "Return")
+    expect_setting("input", None)
+    click(294, 146)
+    run("xdotool", "key", "--delay", "180", "Down", "Escape")
+    click(294, 146)
+    run("xdotool", "key", "--delay", "180", "Down", "Return")
+    expect_setting("input", "pulseaudio:test_microphone")
+    click(294, 146)
+    click(237, 480)  # Dismiss the list by clicking outside it.
+    click(65, 98)
+    wait_for(waveform_visible, "The device picker captured input after dismissal")
+    print("Spectrum, gain drag and keys, filter selection, channels and devices passed", flush=True)
     opened = Path(tmp, "opened-file")
 
     def open_log_from_preferences():
@@ -209,6 +265,11 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     test_panel = start("orvia", "--mic-test")
     window = run("xdotool", "search", "--sync", "--onlyvisible", "--name", "Orvia .*Mic test").splitlines()[0]
     run("xdotool", "windowfocus", "--sync", window)
+    # X11 maps the window before the first engine report. Tab order only
+    # includes Record after the window has received a live route.
+    wait_for(lambda: (state / "observe-test-summary").exists() and summary_only(),
+             "Mic test did not connect to the live engine")
+    time.sleep(.5)  # Allow a UI poll and presentation after the report.
     # With an empty take, the primary button is the last control in the panel.
     run("xdotool", "key", "--delay", "250", "shift+Tab", "Return")
     wait_for(recording, "The primary button did not start recording")
@@ -323,9 +384,6 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     wait_for(window_visible, "Mixer did not reopen for tone setup", timeout=45)
     window = run("xdotool", "search", "--onlyvisible", "--name", "^Orvia$").splitlines()[0]
     run("xdotool", "windowsize", window, "830", "610", "windowfocus", "--sync", window)
-
-    def click(x, y):
-        run("xdotool", "mousemove", "--window", window, str(x), str(y), "click", "1")
 
     time.sleep(1)
     click(746, 432)  # Auto setup in the tone card

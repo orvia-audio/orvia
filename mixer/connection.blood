@@ -1,0 +1,183 @@
+namespace orvia
+
+@derive(Copy, Eq)
+enum Restart {
+    Idle
+    Stopping { pid: u32, until: u64 }
+    Starting { started: u64, until: u64 }
+}
+
+fn Panel.start_engine(mut s: Panel) needs { desktop.Shell, std.sys.Clock } {
+    let started = desktop.wall_ns()
+    if desktop.Shell.launch(1) == 0 {
+        s.error = s.t("Cannot start audio engine","音声エンジンを起動できません")
+        s.restart = .Idle
+        return
+    }
+    s.status = .None
+    s.restart = .Starting { started, until: std.perf.now_ns()+10000000000 }
+    s.last_heartbeat = 0
+}
+
+fn Panel.restart_engine(mut s: Panel) needs { desktop.Shell, std.sys.Clock, std.sys.Fs } {
+    if !(s.restart is .Idle) { return }
+    s.error = ""
+    if desktop.running(s.dir) {
+        let pid = desktop.request_stop(s.dir)
+        s.restart = .Stopping { pid, until: std.perf.now_ns()+5000000000 }
+    } else { s.start_engine() }
+}
+
+fn Panel.poll_restart(mut s: Panel, now: u64) needs { desktop.Shell, std.sys.Clock, std.sys.Fs } {
+    match s.restart {
+        .Idle => return
+        .Stopping { pid, until } => {
+            let running = desktop.running(s.dir)
+            if !running || now > until {
+                if pid != 0 { let _ = desktop.remove("${s.dir}/stop-engine-$pid") }
+                if !running { s.start_engine(); return }
+            } else {
+                if pid == 0 { s.restart = .Stopping { pid: desktop.request_stop(s.dir), until } }
+                return
+            }
+        }
+        .Starting { started, until } => {
+            if s.status is .Some(st) && st.version == s.version && st.observed.ns() >= started {
+                s.restart = .Idle
+                return
+            }
+            if now < until { return }
+        }
+    }
+    s.error = s.t("Audio engine did not restart. Check the log file.","再起動できません。ログファイルを確認してください。")
+    s.restart = .Idle
+}
+
+fn Panel.lease(s: Panel, now: u64, visible: bool, busy: bool) -> str {
+    if !visible && !busy && s.restart is .Idle { return "" }
+    let legacy = if s.status is .Some(status) { !status.window_observers }
+        else { now > s.started+1000000000 }
+    if legacy { return "observe" }
+    if s.test_only { return "observe-test-summary" }
+    if s.page is .Mixer && visible && s.graph_visible && !s.guide.active() {
+        if s.spectrum { "observe-window-spectrum" } else { "observe-window-waveform" }
+    } else { "observe-window-summary" }
+}
+
+fn Panel.observe(mut s: Panel, name: str, now: u64) needs { std.sys.Fs } {
+    if name == s.observer && now < s.last_heartbeat { return }
+    if name != "" {
+        let _ = desktop.atomic("${s.dir}/$name","1")
+        if name == "observe" && s.spectrum && s.page is .Mixer {
+            let _ = desktop.atomic("${s.dir}/observe-spectrum","1")
+        }
+    }
+    // Legacy leases may be shared with another observer and expire on their own.
+    if s.observer != name && s.observer != "" && s.observer != "observe" {
+        let _ = desktop.remove("${s.dir}/${s.observer}")
+    }
+    s.observer = name.clone()
+    s.last_heartbeat = now+2000000000
+}
+
+fn Panel.redraw(s: Panel, a: desktop.Status, b: desktop.Status) -> bool {
+    if s.page is .Devices { return false }
+    if a.version != b.version { return true }
+    if s.page is .Preferences { return false }
+    if a.message != b.message { return true }
+    if s.page is .Mic { return false }
+    if a.monitoring != b.monitoring || a.monitor_error != b.monitor_error { return true }
+    if !s.graph_visible || !s.streaming() { return false }
+    if s.spectrum { return a.spectrum != b.spectrum }
+    if a.signal.peaks.len() != b.signal.peaks.len() { return true }
+    let filter = s.prefs.suppress_noise
+    if filter && a.signal.attenuation_db != b.signal.attenuation_db {
+        if a.signal.attenuation_db is .Some(x) && b.signal.attenuation_db is .Some(y) {
+            if (x*10.0).round() != (y*10.0).round() { return true }
+        } else { return true }
+    }
+    if a.peak != b.peak {
+        if (a.peak > 0.00001) != (b.peak > 0.00001) { return true }
+        if a.peak > 0.00001 && (200.0*a.peak.log10()).round() != (200.0*b.peak.log10()).round() { return true }
+    }
+    for i in 0..a.signal.peaks.len() {
+        if a.signal.peaks[i][0] != b.signal.peaks[i][0] ||
+           (filter && a.signal.peaks[i][1] != b.signal.peaks[i][1]) { return true }
+    }
+    false
+}
+
+fn Panel.report(mut s: Panel, move next: Option<desktop.Status>, wall: u64) -> bool {
+    if next is .Some(st) && st.observed.recent(wall,2000) {
+        let change = if s.status is .Some(last) { s.redraw(last,st) } else { true }
+        s.status = move next
+        return change
+    }
+    if s.status is .Some(old) && !old.observed.recent(wall,2000) {
+        s.status = .None
+        return true
+    }
+    false
+}
+
+fn Panel.poll(mut s: Panel, now: u64, visible: bool, busy: bool) -> bool
+        needs { desktop.Shell, std.sys.Fs, std.sys.Clock } {
+    desktop.Shell.reap()
+    let name = s.lease(now,visible,busy)
+    let changed = name != s.observer
+    s.observe(name,now)
+    let redraw = false
+    if name != "" {
+        let next = desktop.status(s.dir)
+        redraw = s.report(move next,desktop.wall_ns())
+    }
+    if changed || busy || now >= s.next_load {
+        s.next_load = now+1000000000
+        if desktop.load(s.dir) is .Some(prefs) && prefs != s.prefs {
+            s.prefs = prefs.clone()
+            redraw = true
+        }
+    }
+    let before = s.restart
+    s.poll_restart(now)
+    redraw || before != s.restart
+}
+
+test "only visible graphs request history or spectrum; the standalone window owns another lease" {
+    let s = Panel { dir: "" }
+    assert s.lease(1,true,false) == "observe-window-waveform"
+    s.spectrum = true
+    assert s.lease(1,true,false) == "observe-window-spectrum"
+    assert s.lease(1,false,false) == ""
+    s.graph_visible = false
+    assert s.lease(1,true,false) == "observe-window-summary"
+    s.test_only = true
+    assert s.lease(1,false,true) == "observe-test-summary"
+    assert s.lease(3000000000,true,true) == "observe"
+}
+
+test "a stale or malformed update cannot hide a fresh report or leave a dead engine live" {
+    let s = Panel { dir: "" }
+    let st = desktop.Status { observed: desktop.Stamp.from_ns(100), message: "Streaming" }
+    assert s.report(.Some(st),101)
+    assert !s.report(.None,102) && s.streaming()
+    assert s.report(.None,2000000100) && !s.streaming()
+}
+
+test "suppress repaints for meter jitter and an unused after channel" {
+    let s = Panel { dir: "" }
+    let a = desktop.Status { observed: desktop.Stamp {}, message: "Streaming", peak: 0.125 }
+    a.signal.peaks.push([10,20])
+    a.signal.attenuation_db = .Some(6.0)
+    s.status = .Some(a.clone())
+    let b = a.clone()
+    b.peak = 0.12501
+    b.signal.attenuation_db = .Some(6.01)
+    assert !s.redraw(a,b)
+    b.signal.peaks[0][1] = 0
+    assert s.redraw(a,b)
+    s.prefs.suppress_noise = false
+    assert !s.redraw(a,b)
+    b.signal.peaks[0][0] = 11
+    assert s.redraw(a,b)
+}

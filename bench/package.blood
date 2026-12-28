@@ -1,0 +1,5 @@
+Package {
+    name: "measure"
+    entry: "measure.main"
+    deps: [Dep { name: "mix", allow_ffi: true }]
+}

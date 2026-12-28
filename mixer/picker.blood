@@ -1,0 +1,214 @@
+namespace orvia
+
+fn selected(s: Panel, side: Side) -> Option<str> {
+    match side {
+        .Microphone => s.prefs.input.clone()
+        .Cable => s.prefs.output.clone()
+        .Receiver => s.prefs.receiver.clone()
+        .Monitor => s.prefs.monitor.clone()
+        .Source => s.source.clone()
+        .Speaker => s.speaker.clone()
+    }
+}
+
+fn default_label(s: Panel, side: Side) -> str {
+    match side {
+        .Microphone => s.t("System default microphone","システムの既定のマイク")
+        .Speaker => s.t("System default output","システムの既定の出力")
+        .Cable => s.t("Select virtual output","仮想出力を選択")
+        .Receiver => s.t("Match virtual output","仮想出力に合わせる")
+        .Source => s.t("Select virtual microphone","仮想マイクを選択")
+        .Monitor => s.t("Select headphones","ヘッドホンを選択")
+    }
+}
+
+fn device_label(s: Panel, side: Side) -> str {
+    let .Some(id) = selected(s,side) else { return default_label(s,side) }
+    for d in s.devices {
+        if d.port == side.port() && d.id == id { return d.name.clone() }
+    }
+    s.t("Device disconnected","デバイス未接続")
+}
+
+fn picker(s: Panel, mut v: ui.View<Msg>, side: Side) {
+    let label = device_label(s,side)
+    let active = s.picker == Option.Some(side)
+    let disabled = side is .Source | .Speaker && (s.busy() || s.fixture == "mic-playing" || s.fixture == "mic-recording")
+    let style = v.style(ui.Style {
+        opacity: if disabled { 0.5 } else { 1.0 }
+        bg: .Some(rgb(if active { PEACH } else { 0xfbf9f6 })), hover_bg: .Some(rgb(0xf2ede7)), radius: 6.0
+        border: .Some(rgb(if active { ACTIVE } else { BORDER })), border_w: 1.0
+    })
+    let anchor = v.scope_id().child("$side")
+    v.row("$side",ui.Box { h: .Fixed(37.0), style, pad: ui.Insets.xy(13.0,0.0), align: .Center }) { mut r =>
+        let ink = font(mut r,14.0,INK,label)
+        let available = r.width()-if s.test_only { 122.0 } else { 282.0 }
+        let fit = ellipsis(mut r,label,available)
+        r.text_box("title",fit,.Fill,.Hug,ink)
+        icon(mut r,if active { .Up } else { .Down },16.0,INK)
+    }
+    if disabled { v.describe(ui.DISABLED,label); return }
+    let open = Msg.Choose { side, anchor }
+    v.on_click(open)
+    v.on_key(.Down,ui.Mods {},open)
+    v.on_key(.Up,ui.Mods {},open)
+    v.describe_click_label(label)
+}
+
+
+fn ellipsis(mut v: ui.View<Msg>, label: str, max: f32) -> str {
+    let face = if cjk(label) { ui.FACE_USER } else { 0u8 }
+    let ft = ui.Font { size_pt: 14.0, face, explicit_face: true }
+    if v.measure_text(label,ft) <= max { return label.clone() }
+    let bytes: [u8] = label
+    // Measure logarithmically many prefixes, never split a combining mark
+    // or a multi-codepoint emoji in user-supplied device names.
+    let ends = Vec.new<u64>()
+    let n = 0u64
+    while n < bytes.len() {
+        ends.push(n)
+        n = std.text.next_grapheme_bytes(bytes,n)
+    }
+    let low = 0u64
+    let high = ends.len()
+    let remaining = max-v.measure_text("…",ft)
+    while low+1 < high {
+        let mid = (low+high)/2
+        let part = std.text.from_utf8_slice(bytes[..ends[mid]]) ?? ""
+        if v.measure_text(part,ft) <= remaining { low = mid } else { high = mid }
+    }
+    if ends.len() == 0 { return "" }
+    let result = std.text.from_utf8_slice(bytes[..ends[low]]) ?? ""
+    "$result…"
+}
+
+struct OptionRow { id: Option<str>, label: str }
+
+fn choices(s: Panel, side: Side) -> Vec<OptionRow> {
+    let rows = Vec.new<OptionRow>()
+    if side is .Receiver | .Microphone | .Speaker {
+        rows.push(OptionRow { id: .None, label: default_label(s,side) })
+    }
+    for d in s.devices {
+        if d.port == side.port() {
+            rows.push(OptionRow { id: .Some(d.id.clone()), label: d.name.clone() })
+        }
+    }
+    rows
+}
+
+fn Panel.choose(mut s: Panel, side: Side, id: ui.Id) needs { desktop.Audio } {
+    s.picker = .None
+    s.devices = desktop.devices()
+    s.picker = .Some(side)
+    s.anchor = id
+    s.cursor = 0
+    let list = choices(s,side)
+    let saved = selected(s,side)
+    for i in 0..list.len() { if list[i].id == saved { s.cursor = i; break } }
+}
+
+fn select_device(mut p: desktop.Settings, side: Side, id: Option<str>) -> bool {
+    match side {
+        .Microphone => p.input = id.clone()
+        .Cable => {
+            if p.output != id { p.receiver = .None }
+            p.output = id.clone()
+        }
+        .Receiver => p.receiver = id.clone()
+        .Monitor => {
+            p.monitor_enabled = id is .Some(_)
+            p.monitor = id.clone()
+        }
+        .Source | .Speaker => return false
+    }
+    true
+}
+
+fn Panel.pick(mut s: Panel, index: u64) needs { std.sys.Fs } {
+    let .Some(side) = s.picker else { return }
+    let rows = choices(s,side)
+    s.picker = .None
+    if index >= rows.len() { return }
+    let id = rows[index].id.clone()
+    match side {
+        .Speaker => s.speaker = id.clone()
+        .Source => s.source = id.clone()
+        _ => {
+            let result = desktop.update(s.dir) { mut p => select_device(mut p,side,id) }
+            s.saved(move result)
+        }
+    }
+}
+
+fn menu(s: Panel, mut v: ui.View<Msg>, side: Side) {
+    let rows = choices(s,side)
+    let n = rows.len()
+    let saved = selected(s,side)
+    let last = if n == 0 { 0u64 } else { n-1 }
+    let cursor = std.num.min(last,s.cursor)
+    let height = v.height()
+    let width = v.width()
+    let anchor = s.anchor_box
+    let w = anchor.w.min(width-16.0).max(160.0)
+    let below = height-anchor.bottom()-8.0
+    let above = anchor.y-8.0
+    let desired = (10.0+32.0*(last+1).to_f32()).min(248.0)
+    let up = desired > below && above > below
+    let h = desired.min(above.max(below)).max(42.0)
+    let top = (if up { anchor.y-h-4.0 } else { anchor.bottom()+4.0 }).clamp(4.0,height-h-4.0)
+    let left = anchor.x.clamp(4.0,width-w-4.0)
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("picker",ui.Box { style: shade, h: .Fill }) { mut overlay =>
+        overlay.rect("outside",ui.Box.fill())
+        overlay.on_click(.Close)
+        overlay.decorative()
+        overlay.col("place",ui.Box { h: .Fill, pad: ui.Insets { top, left } }) { mut place =>
+            let st = place.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(rgb(WHITE))
+                border: .Some(rgb(BORDER)), radius: 6.0, border_w: 1.0
+                shadow_blur: 12.0, shadow_dy: 5.0, shadow_alpha: 0.18
+            })
+            place.scroll("list",ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(5.0) }) { mut list =>
+                list.key(.Escape,ui.Mods {},.Close)
+                list.key(.Down,ui.Mods {},.Cursor(std.num.min(cursor+1,last)))
+                list.key(.Up,ui.Mods {},.Cursor(if cursor > 0 { cursor-1 } else { 0 }))
+                list.key(.Home,ui.Mods {},.Cursor(0))
+                list.key(.End,ui.Mods {},.Cursor(last))
+                list.key(.Enter,ui.Mods {},.Select(cursor))
+                if n == 0 {
+                    let label = if side is .Cable { s.t("No supported virtual output available","利用可能な仮想出力がありません") }
+                        else { s.t("No device available","利用可能なデバイスがありません") }
+                    text(mut list,"empty",label,14.0,MUTED)
+                }
+                for i in 0..n {
+                    let style = list.style(ui.Style {
+                        bg: .Some(rgb(if cursor == i { 0xffe4d7 } else { WHITE }))
+                        hover_bg: .Some(rgb(PEACH)), radius: 4.0
+                    })
+                    list.row("item-$i",ui.Box { h: .Fixed(32.0), pad: ui.Insets.xy(8.0,0.0), align: .Center, style }) { mut r =>
+                        let ink = font(mut r,14.0,INK,rows[i].label)
+                        let label = ellipsis(mut r,rows[i].label,w-52.0)
+                        r.text_box("label",label,.Fill,.Hug,ink)
+                        if rows[i].id == saved { icon(mut r,.Check,16.0,INK) }
+                    }
+                    list.on_click(.Select(i))
+                    list.describe_click_label(rows[i].label)
+                }
+            }
+        }
+    }
+}
+
+test "a new cable clears the old receiver, and test choices never replace the live route" {
+    let p = desktop.Settings { output: .Some("a"), receiver: .Some("b") }
+    assert select_device(mut p,.Cable,.Some("a"))
+    assert p.receiver == Option.Some("b")
+    assert !select_device(mut p,.Source,.Some("test"))
+    assert !select_device(mut p,.Speaker,.Some("test"))
+    assert p.receiver == Option.Some("b") && p.monitor is .None
+    assert select_device(mut p,.Cable,.Some("c"))
+    assert p.receiver is .None
+    assert select_device(mut p,.Monitor,.Some("headphones"))
+    assert p.monitor_enabled
+}

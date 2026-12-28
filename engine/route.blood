@@ -1,0 +1,112 @@
+namespace engine
+
+@derive(Copy)
+struct Pair { input: u64 = 0, output: u64 = 0 }
+
+fn Pair.healthy(p: Pair) -> bool needs { desktop.Audio } {
+    desktop.Audio.counter(p.input,desktop.HEALTHY) != 0 && desktop.Audio.counter(p.output,desktop.HEALTHY) != 0
+}
+
+fn Pair.close(p: Pair) needs { desktop.Audio } {
+    // A monitor input callback can still be writing to the output until it stops.
+    desktop.Audio.close(p.input)
+    desktop.Audio.close(p.output)
+}
+
+fn Pair.open(source: desktop.Device, dest: desktop.Device, monitor: bool) -> Pair
+        needs { desktop.Audio } fails { desktop.Unavailable } {
+    let output = dest.open(true,0)
+    if output == 0 {
+        fail desktop.Unavailable { message: "Cannot open ${dest.name}" }
+    }
+    let input = source.open(true,if monitor { output } else { 0 })
+    if input == 0 {
+        desktop.Audio.close(output)
+        fail desktop.Unavailable { message: "Cannot open ${source.name}" }
+    }
+    Pair { input, output }
+}
+
+struct Route { devices: Pair, input: desktop.Device, output: desktop.Device }
+
+fn connect(s: desktop.Settings) -> Route needs { desktop.Audio } fails { desktop.Unavailable } {
+    let list = desktop.devices()
+    let output = desktop.find(list.view_of(),.Output,s.output)?
+    let input = desktop.find(list.view_of(),.Input,s.input)?
+    let devices = Pair.open(input,output,false)?
+    Route { devices, input, output }
+}
+
+fn default_changed(d: desktop.Device) -> bool needs { desktop.Audio } {
+    let list = desktop.devices()
+    for current in list {
+        if current.port is .Input && current.preferred { return current.id != d.id }
+    }
+    true
+}
+
+struct Monitor {
+    devices: Pair = Pair {}
+    selected: Option<str> = .None
+    receiver: Option<str> = .None
+    retry: u64 = 0
+    error: Option<str> = .None
+}
+
+fn open_monitor(s: desktop.Settings, output: desktop.Device) -> Pair
+        needs { desktop.Audio } fails { desktop.Unavailable } {
+    let list = desktop.devices()
+    let source = desktop.receiver(list.view_of(),output,s.receiver)?
+    let headphones = desktop.find(list.view_of(),.Headphones,s.monitor)?
+    Pair.open(source,headphones,true)?
+}
+
+fn Monitor.update(mut m: Monitor, s: desktop.Settings, output: desktop.Device, now: u64) needs { desktop.Audio } {
+    let wanted = s.monitor_enabled && s.monitor is .Some(_)
+    if !wanted || s.monitor != m.selected || s.receiver != m.receiver {
+        m.devices.close()
+        m.devices = Pair {}
+        m.retry = 0
+        m.error = .None
+        m.selected = s.monitor.clone()
+        m.receiver = s.receiver.clone()
+    }
+    if !wanted { return }
+    if m.devices.input != 0 {
+        if m.devices.healthy() { return }
+        m.devices.close()
+        m.devices = Pair {}
+        m.error = .Some("Headphone monitor disconnected")
+    }
+    if now < m.retry { return }
+    m.retry = now+2000000000
+    try {
+        m.devices = open_monitor(s,output)?
+        m.error = .None
+    } catch { desktop.Unavailable { message } => { m.error = .Some(message) } }
+}
+
+struct Observation {
+    analyzer: Option<mix.Analyzer> = .None
+    latest: Option<mix.Spectrum> = .None
+    start: u64 = 0
+}
+
+fn Observation.update(mut o: Observation, snapshot: Snapshot, requested: bool, now: u64) {
+    if !requested {
+        o.latest = .None
+        o.analyzer = .None
+        return
+    }
+    if snapshot.window.len() != 0 && now <= snapshot.start+650000000 {
+        let active = false
+        for v in snapshot.window { if v != 0.0 { active = true; break } }
+        if active {
+            let plan = match move o.analyzer { .Some(a) => a, .None => mix.Analyzer.new() }
+            o.latest = .Some(plan.measure(snapshot.window.view_of()))
+            o.analyzer = .Some(move plan)
+        } else { o.latest = .Some(mix.Spectrum {}) }
+        o.start = snapshot.start
+    }
+    if now > o.start+650000000 { o.latest = .None }
+}

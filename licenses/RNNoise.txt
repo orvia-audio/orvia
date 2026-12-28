@@ -1,3 +1,7 @@
+Orvia uses the RNNoise parameters in mix/model/weights.rnn, unchanged from
+https://github.com/orvia-audio/nnnoiseless/blob/5974c997bbfc782267fbc09b676ba30cc7b44029/src/weights.rnn
+SHA-256 e6de5fbfadf7ec91d1b24d6a6ccfd0290cb4d8bf555c5eab3ce41506f67a58b1
+
 Copyright (c) 2020, Joe Neeman
 Copyright (c) 2017, Mozilla
 Copyright (c) 2007-2017, Jean-Marc Valin

@@ -1,3 +1,7 @@
+Orvia's WebRTC suppressor adapts the estimator, filter bank and resampling
+algorithms from Sonora at revision 037cad0e6d2203619909b3af9aeb0fcb98aceb64.
+https://github.com/orvia-audio/sonora/tree/037cad0e6d2203619909b3af9aeb0fcb98aceb64
+
 Copyright (c) 2011, The WebRTC Project Authors. All rights reserved.
 Copyright (c) 2016, Arun Raghavan and contributors. All rights reserved.
 Copyright (c) 2026, dignifiedquire. All rights reserved.

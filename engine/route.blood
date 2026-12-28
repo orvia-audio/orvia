@@ -30,7 +30,7 @@ fn Pair.open(source: desktop.Device, dest: desktop.Device, monitor: bool) -> Pai
 struct Route { devices: Pair, input: desktop.Device, output: desktop.Device }
 
 fn connect(s: desktop.Settings) -> Route needs { desktop.Audio } fails { desktop.Unavailable } {
-    let list = desktop.devices()
+    let list = desktop.route_devices(s.output)
     let output = desktop.find(list.view_of(),.Output,s.output)?
     let input = desktop.find(list.view_of(),.Input,s.input)?
     let devices = Pair.open(input,output,false)?

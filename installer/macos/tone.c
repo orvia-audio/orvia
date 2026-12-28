@@ -14,7 +14,7 @@ static const char source[] = "BlackHole16ch_UID", receiver[] = "BlackHole2ch_UID
 static int present(void) {
     Endpoints list = {0};
     int mask = 0;
-    if (audio_discover(&list)) {
+    if (audio_discover(&list, NULL)) {
         for (size_t i = 0; i < list.count; ++i) {
             const Endpoint *d = &list.items[i];
             if (strcmp(d->id, source) == 0) mask |= d->input ? 1 : 2;

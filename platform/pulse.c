@@ -98,7 +98,8 @@ static void source(pa_context *c, const pa_source_info *info, int end, void *lis
     if (!end && info) add(list,1,info->name,info->description);
 }
 
-int audio_discover(Endpoints *list) {
+int audio_discover(Endpoints *list, const char *required_output) {
+    (void)required_output;
     Pulse p={0};
     int ok=connect_server(&p);
     if (ok) {

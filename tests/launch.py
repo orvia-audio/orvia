@@ -95,7 +95,9 @@ def test(binary, home):
     state.mkdir(parents=True)
     config = {"check_updates_automatically": False}
     if sys.platform == "win32":
-        config.update(input="wasapi:missing-input", output="wasapi:missing-output")
+        # An absent, well-formed ID exercises the disconnected fast path.
+        config.update(input="wasapi:{0.0.1.00000000}.{00000000-0000-0000-0000-000000000098}",
+                      output="wasapi:{0.0.0.00000000}.{00000000-0000-0000-0000-000000000099}")
     settings = state / "settings.json"
     settings.write_text(json.dumps(config))
     status = state / "status.json"
@@ -110,7 +112,7 @@ def test(binary, home):
         print(report["version"], report["message"], flush=True)
         assert report["version"] and report["window_observers"]
         if sys.platform == "win32":
-            assert "Streaming" not in report["message"] and report["message"]
+            assert report["message"] == "Selected virtual output is disconnected"
         else:
             assert "Choose a virtual output" in report["message"]
         engine_pid = int(pid.read_text())

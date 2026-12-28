@@ -39,7 +39,7 @@ struct Stream {
 uint64_t audio_ticks(void);
 void audio_wait_ms(unsigned ms);
 Endpoint *audio_add(Endpoints *list, int input, int preferred);
-int audio_discover(Endpoints *list);
+int audio_discover(Endpoints *list, const char *required_output);
 int audio_start(Stream *s, const char *id);
 void audio_stop(Stream *s);
 void audio_capture(Stream *s, const void *in, size_t n, unsigned channels);

@@ -9,7 +9,11 @@
 #endif
 
 static int active;
-int audio_discover(Endpoints *list) {
+int audio_discover(Endpoints *list, const char *required_output) {
+    if (*required_output) {
+        assert(!strcmp(required_output,"missing"));
+        return 1;
+    }
     Endpoint *item = audio_add(list, 1, 1);
     if (!item) return 0;
     memcpy(item->name,"Input",sizeof("Input"));
@@ -37,12 +41,16 @@ static Frame sample(size_t index) {
 }
 
 static void lifecycle(void) {
-    uint64_t list = orvia_audio_list();
+    uint64_t list = orvia_audio_list(NULL,0);
     char id[1024], label[1024], driver[512];
     assert(list);
     assert(orvia_audio_item(list,0,id,sizeof(id),label,sizeof(label),driver,sizeof(driver)) == 7);
     assert(!strcmp(id,"in") && !strcmp(label,"Input"));
     assert(!orvia_audio_item(list,1,id,sizeof(id),label,sizeof(label),driver,sizeof(driver)));
+    orvia_audio_list_free(list);
+    assert(!orvia_audio_list("bad\0name",8));
+    list = orvia_audio_list("missing",7);
+    assert(list && !orvia_audio_item(list,0,id,sizeof(id),label,sizeof(label),driver,sizeof(driver)));
     orvia_audio_list_free(list);
     assert(!orvia_audio_open("bad\0name",8,1,0,0));
     assert(!orvia_audio_open("fail",4,1,1,0));

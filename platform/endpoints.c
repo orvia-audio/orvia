@@ -17,7 +17,8 @@
 #include "vendor/miniaudio.h"
 
 #ifndef _WIN32
-int audio_discover(Endpoints *list) {
+int audio_discover(Endpoints *list, const char *required_output) {
+    (void)required_output;
     ma_context ctx;
     if (ma_context_init(NULL,0,NULL,&ctx)!=MA_SUCCESS) return 0;
     ma_device_info *devices[2];

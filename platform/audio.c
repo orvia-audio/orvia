@@ -84,10 +84,14 @@ void orvia_audio_list_free(uint64_t ptr) {
     if (list) { free(list->items); free(list); }
 }
 
-uint64_t orvia_audio_list(void) {
+uint64_t orvia_audio_list(const char *output, size_t len) {
+    char id[1024];
+    if (len >= sizeof(id) || (len && memchr(output,0,len))) return 0;
+    if (len) memcpy(id,output,len);
+    id[len]=0;
     Endpoints *list = calloc(1,sizeof(*list));
     if (!list) return 0;
-    if (!audio_discover(list) || list->failed) {
+    if (!audio_discover(list,id) || list->failed) {
         orvia_audio_list_free((uint64_t)list);
         return 0;
     }

@@ -65,14 +65,30 @@ static int scan(Endpoints *list, IMMDeviceEnumerator *devices, EDataFlow flow) {
     return SUCCEEDED(result);
 }
 
-int audio_discover(Endpoints *list) {
+// A disconnected route retries once a second. Avoid opening every endpoint
+// property store if Windows can already confirm the selected cable is gone.
+static int missing_output(IMMDeviceEnumerator *devices, const char *id) {
+    if (!id || !id[0]) return 0;
+    WCHAR wide[1024];
+    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,id,-1,wide,1024)) return 0;
+    IMMDevice *device;
+    HRESULT result = IMMDeviceEnumerator_GetDevice(devices,wide,&device);
+    if (FAILED(result)) return result == E_NOTFOUND;
+    DWORD state = 0;
+    result = IMMDevice_GetState(device,&state);
+    IMMDevice_Release(device);
+    return SUCCEEDED(result) && !(state & DEVICE_STATE_ACTIVE);
+}
+
+int audio_discover(Endpoints *list, const char *required_output) {
     HRESULT init = CoInitializeEx(NULL,COINIT_MULTITHREADED);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return 0;
     int ok = 0;
     IMMDeviceEnumerator *devices;
     if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator,NULL,CLSCTX_INPROC_SERVER,
                                     &IID_IMMDeviceEnumerator,(void **)&devices))) {
-        ok = scan(list,devices,eRender) && scan(list,devices,eCapture);
+        ok = missing_output(devices,required_output) ||
+             (scan(list,devices,eRender) && scan(list,devices,eCapture));
         IMMDeviceEnumerator_Release(devices);
     }
     if (SUCCEEDED(init)) CoUninitialize();

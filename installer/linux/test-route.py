@@ -61,9 +61,16 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
         devices = json.loads(run("pactl", "--format=json", "list", kind))
         assert next(d["description"] for d in devices if d["name"] == name) == description
     run("pactl", "load-module", "module-null-sink", "sink_name=test_input", "rate=48000")
-    run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
-        "source_name=test_microphone")
-    run("pactl", "load-module", "module-null-sink", "sink_name=test_headphones", "rate=48000")
+
+    def microphone(*options):
+        return run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
+                   "source_name=test_microphone", *options).strip()
+
+    def headset():
+        return run("pactl", "load-module", "module-null-sink", "sink_name=test_headphones", "rate=48000").strip()
+
+    mic_module = microphone()
+    headphones_module = headset()
     (state / "settings.json").write_text(json.dumps({
         "input": "pulseaudio:test_microphone", "output": "pulseaudio:orvia_output",
         "gain_percent": 100, "suppress_noise": False, "monitor": "pulseaudio:test_headphones",
@@ -415,6 +422,78 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as processes:
     assert take.read_bytes() == second
     (state / "close-window").touch()
     assert mixer.wait(timeout=10) == 0
+
+    # A selected endpoint can disappear while the default speaker is available.
+    # Do not silently start playing the microphone to an unrelated device.
+    run("pactl", "load-module", "module-null-sink", "sink_name=test_guard")
+    run("pactl", "set-default-sink", "test_guard")
+    guard = device_index("sinks", "test_guard")
+
+    def expect_route(message="Streaming", monitoring=True, monitor_error=False):
+        def matches():
+            (state / "observe-summary").touch()
+            assert all(s["sink"] != guard for s in pulse_devices("sink-inputs")), "Unexpected playback to speakers"
+            if not status.exists():
+                return False
+            info = json.loads(status.read_text())
+            return (message in info["message"] and info["monitoring"] == monitoring
+                    and bool(info.get("monitor_error")) == monitor_error)
+        try:
+            wait_for(matches, f"Expected {message} with monitoring={monitoring} and monitor_error={monitor_error}")
+        except RuntimeError:
+            print((state / "engine-log.txt").read_text()[-1500:])
+            raise
+
+    set_controls(monitor_enabled=True, suppress_noise=False, gain_percent=100, low_cut_hz=0, compressor_ratio=1)
+    expect_route()
+    # Record the fallback speaker continuously to catch even brief reroutes.
+    guard_path = Path(tmp, "guard.raw")
+    with guard_path.open("wb") as output:
+        watcher = start("parec", "-d", "test_guard.monitor", "--raw", "--format=float32le",
+                        "--channels=2", "--rate=48000", "--latency-msec=20", stdout=output)
+    with tempfile.TemporaryFile() as signal_file:
+        signal_file.write(marker.tobytes() * 90)
+        signal_file.seek(0)
+        generator = start("pacat", "-d", "test_input", "--raw", "--format=s16le",
+                          "--channels=1", "--rate=48000", "--latency-msec=20", stdin=signal_file)
+    assert record_headphones(lambda: time.sleep(.5)) > 150
+    run("pactl", "unload-module", headphones_module)
+    expect_route(monitoring=False, monitor_error=True)
+    headset()
+    expect_route()
+    run("pactl", "unload-module", mic_module)
+    expect_route("Selected microphone is disconnected", monitoring=False)
+    microphone("channels=1", "channel_map=mono")
+    expect_route()
+    set_controls(output="pulseaudio:test_guard")
+    expect_route("Selected virtual output is disconnected", monitoring=False)
+    set_controls(output="pulseaudio:orvia_output")
+    expect_route()
+    modules = run("pactl", "list", "short", "modules").splitlines()
+
+    def loaded_module(arg):
+        return next(line.split()[0] for line in modules if arg in line.split())
+
+    run("pactl", "unload-module", loaded_module("source_name=orvia_microphone"))
+    expect_route(monitoring=False, monitor_error=True)
+    run("pactl", "unload-module", loaded_module("sink_name=orvia_output"))
+    expect_route("Selected virtual output is disconnected", monitoring=False)
+    run("pactl", "load-module", "module-null-sink", "sink_name=orvia_output", "rate=48000", "channels=2")
+    expect_route(monitoring=False, monitor_error=True)
+    run("pactl", "load-module", "module-remap-source", "master=orvia_output.monitor",
+        "source_name=orvia_microphone", "channels=2")
+    expect_route()
+    assert record_headphones(lambda: time.sleep(.5)) > 150, "Silent monitor after recovery"
+    assert generator.poll() is None and watcher.poll() is None
+    for proc in (generator, watcher):
+        proc.terminate()
+        proc.wait(timeout=5)
+    guard_samples = array.array("f", guard_path.read_bytes())
+    assert len(guard_samples) >= 96000 and not any(guard_samples), "Expected silence on the fallback speaker"
+    set_controls(monitor_enabled=False)
+    expect_route(monitoring=False)
+    print("Device removal, recovery and output selection passed", flush=True)
+
     # Follow default changes through a live server connection even when both inputs stay online.
     run("pactl", "load-module", "module-remap-source", "master=test_input.monitor",
         "source_name=test_alternate", "source_properties=device.description=OrviaAlternate")

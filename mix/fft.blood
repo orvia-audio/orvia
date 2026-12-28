@@ -111,17 +111,87 @@ fn radix_two(mut x: [Complex], roots: [Complex], m: u64) {
     if step < m { stage_two(mut x,roots,m) }
 }
 
+// A block of adjacent bins shares the same radix. Work on their
+// components in parallel, keeping the scalar order within each lane.
+@derive(Copy)
+struct Bins4 {
+    re: simd<f32, 4>
+    im: simd<f32, 4>
+}
+
+@inline fn Bins4.load(x: [Complex], i: u64, step: u64) -> Bins4 {
+    let a = x[i]
+    let b = x[i+step]
+    let c = x[i+2*step]
+    let d = x[i+3*step]
+    Bins4 {
+        re: std.simd.f32x4.from_array([a.re,b.re,c.re,d.re])
+        im: std.simd.f32x4.from_array([a.im,b.im,c.im,d.im])
+    }
+}
+
+@inline fn Bins4.store(a: Bins4, mut x: [Complex], at: u64) {
+    let re = std.simd.f32x4.to_array(a.re)
+    let im = std.simd.f32x4.to_array(a.im)
+    for j in 0..4 { x[at+j] = Complex { re: re[j], im: im[j] } }
+}
+
+@inline fn Bins4.plus(a: Bins4, b: Bins4) -> Bins4 { Bins4 { re: a.re+b.re, im: a.im+b.im } }
+@inline fn Bins4.minus(a: Bins4, b: Bins4) -> Bins4 { Bins4 { re: a.re-b.re, im: a.im-b.im } }
+@inline fn Bins4.product(a: Bins4, b: Bins4) -> Bins4 {
+    Bins4 { re: a.re*b.re-a.im*b.im, im: a.re*b.im+a.im*b.re }
+}
+@inline fn Bins4.scaled(a: Bins4, value: f32) -> Bins4 {
+    let s = std.simd.f32x4.splat(value)
+    Bins4 { re: a.re*s, im: a.im*s }
+}
+@inline fn Bins4.minus_i(a: Bins4) -> Bins4 { Bins4 { re: a.im, im: std.simd.f32x4.splat(0.0)-a.re } }
+
+fn stage_sixteen(mut x: [Bins4], w: [Complex]) {
+    let twice = Bins4.load(w,0,120)
+    let once = Bins4.load(w,0,60)
+    for g in 0..30 {
+        let i = 4*g
+        let a = x[i]
+        let b = x[i+1].product(twice)
+        let c = x[i+2]
+        let d = x[i+3].product(twice)
+        let even = a.plus(b)
+        let odd = a.minus(b)
+        let u = c.plus(d).product(once)
+        let v = c.minus(d).product(once).minus_i()
+        x[i] = even.plus(u)
+        x[i+1] = odd.plus(v)
+        x[i+2] = even.minus(u)
+        x[i+3] = odd.minus(v)
+    }
+}
+
+fn stage_thirty_two(mut x: [Bins4], w: [Complex]) {
+    for g in 0..4 {
+        let rot = Bins4.load(w,g*120,30)
+        for k in 0..15 {
+            let i = 8*k+g
+            let a = x[i]
+            let b = x[i+4].product(rot)
+            x[i] = a.plus(b)
+            x[i+4] = a.minus(b)
+        }
+    }
+}
+
 // Combine the conjugate rotations in each butterfly. The constants are
 // cos/sin(2π/5), cos/sin(4π/5), and sin(2π/3), rounded once to f32.
-fn radix_five(mut x: [Complex], w: [Complex]) {
+fn radix_five(mut x: [Bins4], w: [Complex]) {
     for group in 0..3 {
-        for f in 0..32 {
-            let i = 160*group+f
+        for bin in 0..8 {
+            let f = 4*bin
+            let i = 40*group+bin
             let a = x[i]
-            let b = x[i+32].product(w[f*6])
-            let c = x[i+64].product(w[f*12])
-            let d = x[i+96].product(w[f*18])
-            let e = x[i+128].product(w[f*24])
+            let b = x[i+8].product(Bins4.load(w,f*6,6))
+            let c = x[i+16].product(Bins4.load(w,f*12,12))
+            let d = x[i+24].product(Bins4.load(w,f*18,18))
+            let e = x[i+32].product(Bins4.load(w,f*24,24))
             let s = b.plus(e)
             let t = c.plus(d)
             let p = b.minus(e).minus_i()
@@ -131,25 +201,25 @@ fn radix_five(mut x: [Complex], w: [Complex]) {
             let odd1 = p.scaled(0.95105652).plus(q.scaled(0.58778525))
             let odd2 = p.scaled(0.58778525).minus(q.scaled(0.95105652))
             x[i] = a.plus(s).plus(t)
-            x[i+32] = even1.plus(odd1)
-            x[i+64] = even2.plus(odd2)
-            x[i+96] = even2.minus(odd2)
-            x[i+128] = even1.minus(odd1)
+            x[i+8] = even1.plus(odd1)
+            x[i+16] = even2.plus(odd2)
+            x[i+24] = even2.minus(odd2)
+            x[i+32] = even1.minus(odd1)
         }
     }
 }
 
-fn radix_three(mut x: [Complex], w: [Complex]) {
-    for i in 0..160 {
+fn radix_three(mut x: [Bins4], w: [Complex]) {
+    for i in 0..40 {
         let a = x[i]
-        let b = x[i+160].product(w[i*2])
-        let c = x[i+320].product(w[i*4])
+        let b = x[i+40].product(Bins4.load(w,i*8,2))
+        let c = x[i+80].product(Bins4.load(w,i*16,4))
         let sum = b.plus(c)
         let even = a.minus(sum.scaled(0.5))
         let odd = b.minus(c).minus_i().scaled(0.8660254)
         x[i] = a.plus(sum)
-        x[i+160] = even.plus(odd)
-        x[i+320] = even.minus(odd)
+        x[i+40] = even.plus(odd)
+        x[i+80] = even.minus(odd)
     }
 }
 
@@ -157,13 +227,18 @@ fn Fourier.run(mut p: Fourier) {
     let x = p.work.view_of_mut()
     let w = p.roots.view_of()
     if p.n == 960 {
-        // Constant stage sizes for the two audio models' hot path.
+        // The first pass produces 120 contiguous groups of four bins.
+        // Stay in this layout for all the remaining stages of the transform.
         assert x.len() == 480 && w.len() == 960
         stage_four(mut x,w,1)
-        stage_four(mut x,w,4)
-        stage_two(mut x,w,32)
-        radix_five(mut x,w)
-        radix_three(mut x,w)
+        let zeros = std.simd.f32x4.splat(0.0)
+        let y = [Bins4 { re: zeros, im: zeros }; 120]
+        for i in 0..120 { y[i] = Bins4.load(x,i*4,1) }
+        stage_sixteen(mut y,w)
+        stage_thirty_two(mut y,w)
+        radix_five(mut y,w)
+        radix_three(mut y,w)
+        for i in 0..120 { y[i].store(mut x,i*4) }
     } else { radix_two(mut x,w,p.radix2) }
 }
 

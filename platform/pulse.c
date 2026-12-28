@@ -158,8 +158,11 @@ int audio_start(Stream *s, const char *id) {
     s->backend=p;
     if (!connect_server(p)) return 0;
     const pa_sample_spec spec={PA_SAMPLE_FLOAT32NE,48000,2};
-    const pa_buffer_attr attr={.maxlength=UINT32_MAX,.tlength=3*3840,.prebuf=UINT32_MAX,
-                               .minreq=3840,.fragsize=3840};
+    // Two callbacks per 10 ms processing block. Keep the full drift
+    // reserve in the live queue and target 20 ms in the sound server.
+    const uint32_t period=240*sizeof(Frame);
+    const pa_buffer_attr attr={.maxlength=UINT32_MAX,.tlength=4*period,.prebuf=UINT32_MAX,
+                               .minreq=period,.fragsize=period};
     const pa_stream_flags_t flags=PA_STREAM_DONT_MOVE|PA_STREAM_ADJUST_LATENCY;
     p->stream=pa_stream_new(p->context,s->input?"Orvia capture":"Orvia playback",&spec,NULL);
     int result=-1;

@@ -15,8 +15,8 @@ void orvia_audio_close(uint64_t);
 static const char source[] = "BlackHole16ch_UID", receiver[] = "BlackHole2ch_UID";
 
 // The hosted probe can be descheduled for longer than a 40 ms period.
-// Use eight 10 ms blocks where the temporary loop allows it. The app
-// leaves device periods alone and other Core Audio clients may differ.
+// Six 10 ms blocks leave 40 ms before the engine's 100 ms stall cutoff.
+// The app leaves device periods alone and other clients may differ.
 static UInt32 probe_period(AudioObjectID id) {
     const AudioObjectPropertyAddress range = {
         kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
@@ -24,7 +24,7 @@ static UInt32 probe_period(AudioObjectID id) {
     AudioValueRange sizes = {0};
     UInt32 size = sizeof(sizes);
     if (AudioObjectGetPropertyData(id, &range, 0, NULL, &size, &sizes) != noErr || size != sizeof(sizes)) return 0;
-    if (sizes.mMinimum <= 3840 && sizes.mMaximum >= 3840) return 3840;
+    if (sizes.mMinimum <= 2880 && sizes.mMaximum >= 2880) return 2880;
     if (sizes.mMinimum <= 1920 && sizes.mMaximum >= 1920) return 1920;
     fprintf(stderr, "Unsupported loop period range %.0f to %.0f frames\n", sizes.mMinimum, sizes.mMaximum);
     return 0;

@@ -223,7 +223,8 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     Trace *before = &source_loop->trace, *after = &receiver_loop->trace;
     *before = (Trace){0};
     *after = (Trace){0};
-    uint64_t deadline = ticks() + 15000;
+    uint64_t previous = ticks(), longest = 0, late_at = 0;
+    const uint64_t deadline = previous + 15000;
     atomic_store(&source_loop->recording, true);
     atomic_store(&receiver_loop->recording, true);
     while (atomic_load(&source_loop->recording) || atomic_load(&receiver_loop->recording)) {
@@ -231,8 +232,17 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
             fprintf(stderr, "Incomplete native Core Audio capture\n");
             return incomplete;
         }
+        // A scheduling witness outside the engine. This thread neither
+        // feeds nor drains audio, and its timing never excuses a failed take.
         usleep(10000);
+        uint64_t now = ticks();
+        if (now - previous > longest) {
+            longest = now - previous;
+            late_at = now;
+        }
+        previous = now;
     }
+    fprintf(stderr, "Probe: longest 10 ms sleep %llu ms at %llu\n", longest, late_at);
     report("Source", before);
     report("Receiver", after);
     double in_left = analyze("Source L", before->left, .25);

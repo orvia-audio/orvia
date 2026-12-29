@@ -160,6 +160,15 @@ jobs:
       - name: Open the Intel image and measure the BlackHole route
         timeout-minutes: 6
         run: bash installer/macos/test-package.sh dist/*x86_64.dmg --route
+      - uses: actions/download-artifact@v8.0.2
+        if: success() || failure()
+        with:
+          name: macOS-IR
+          path: target/diagnose
+      - name: Compare worker policies on the same host
+        if: success() || failure()
+        timeout-minutes: 12
+        run: bash installer/macos/compare-scheduling.sh
 
   mac:
     needs: intel
@@ -183,3 +192,12 @@ jobs:
       - name: Open the Apple silicon image and measure the BlackHole route
         timeout-minutes: 6
         run: bash installer/macos/test-package.sh dist/*aarch64.dmg --route
+      - uses: actions/download-artifact@v8.0.2
+        if: success() || failure()
+        with:
+          name: macOS-IR
+          path: target/diagnose
+      - name: Compare worker policies on the same host
+        if: success() || failure()
+        timeout-minutes: 12
+        run: bash installer/macos/compare-scheduling.sh

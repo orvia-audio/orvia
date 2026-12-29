@@ -4,7 +4,7 @@ The comparison starts at [feeab542](https://github.com/orvia-audio/orvia/commit/
 
 We extracted the standard Windows [base](https://github.com/orvia-audio/orvia/actions/runs/45235760248) and [PR](https://github.com/orvia-audio/orvia/actions/runs/52303161421) MSI files. We used the Ubuntu [base](https://github.com/orvia-audio/orvia/actions/runs/45235760123) and [PR](https://github.com/orvia-audio/orvia/actions/runs/52294811272) packages on the same isolated graph. macOS timings use native Apple silicon builds. The [first round](https://github.com/orvia-audio/orvia/blob/b6a304eaa62e5b740c8d74a1a6a9639b0ba7fe00/docs/performance.md) used local builds of [794a3fe](https://github.com/orvia-audio/orvia/commit/794a3fe30d5a8cc0f78cb034bc9d3eb4a9b75255). We repeated the mixed-version upgrade test with the packaged builds. The [second Windows round](https://github.com/orvia-audio/orvia/blob/747b396a8c59dd4b532853d70bb6f4be1072c4b3/docs/performance.md) used the package before the Windows clock change. We measured Windows again after the change.
 
-- On this hardware the noise filters stayed within 0.000004 of full scale compared with the base. Processing time varied by host and filter. WebRTC was faster on all three. Windows DeepFilterNet3 had a higher median and a longer tail.
+- On this hardware the noise filters stayed within 0.000004 of full scale compared with the base. Processing time varied by host and filter. WebRTC was faster on all three. Windows DeepFilterNet3 initially had a higher median and a longer tail. The [follow-up measurements](#follow-up-measurements) cover the subsequent optimization and macOS audio fixes.
 - The virtual Linux route used less CPU and delivered test pulses about 15 ms earlier. Memory use rose with the waveform visible. Disconnected Windows and macOS engines reported status sooner. The Mac used more CPU while retrying. The direction varied across Windows runs.
 
 ## Did the audio change?
@@ -207,7 +207,7 @@ Windows checks included enumeration of eight endpoints, 200 alternating probes o
 
 The hosted Mac did have glitches. The first 50% take registered 2,202 missing engine frames, with a 95 ms interval between two probe polls. A new full take passed. A [second Intel run at the same revision](https://github.com/orvia-audio/orvia/actions/runs/52294808059/job/161727654875) measured a 0.4997 ratio. At half gain, the source had four clean windows per channel and the receiver had three. The engine counter reached 2,481 missing frames and the probe observed a 100 ms polling interval. An [earlier run](https://github.com/orvia-audio/orvia/actions/runs/52293238137/job/161722501865) exhausted all three takes with gaps already present in the source. [The test rules](testing.md#macos) retain the failed measurements and require a complete passing take at each gain. The checks establish routing and gain behavior. They cannot isolate the cause of each gap or establish uninterrupted delivery on every host.
 
-Two more jobs with 40 ms periods exhausted all three takes at [full gain](https://github.com/orvia-audio/orvia/actions/runs/52303161414/job/161755697043) and [half gain](https://github.com/orvia-audio/orvia/actions/runs/52303151302/job/161755592874). In the last full-gain take all four source windows were clean, but the receiver had a 40 ms gap. Other takes showed interruptions at the source. Probe polling intervals reached 115 ms. The [driver](https://github.com/ExistentialAudio/BlackHole/blob/v0.7.1/BlackHole/BlackHole.c#L4303-L4312) can reject a late write. We have no driver trace tying any individual gap to that condition.
+Two more jobs with 40 ms periods exhausted all three takes at [full gain](https://github.com/orvia-audio/orvia/actions/runs/52303161414/job/161755697043) and [half gain](https://github.com/orvia-audio/orvia/actions/runs/52303151302/job/161755592874). In the last full-gain take all four source windows were clean, but the receiver had a 40 ms gap. Other takes showed interruptions at the source. Probe polling intervals reached 115 ms. The [driver](https://github.com/ExistentialAudio/BlackHole/blob/v0.7.1/BlackHole/BlackHole.c#L4552-L4600) can reject a late write. We have no driver trace tying any individual gap to that condition.
 
 We tried an 80 ms period on the hosted probe. In a queue simulation with an 80 ms processing pause and on-time device callbacks, 6 of 128 schedules at a 40 ms period and 84 of 128 at an 80 ms period avoided both missing and dropped frames. We used equal capture and playback periods, eight relative playback phases and sixteen offsets for a single pause one second into a three-second stream. This simulation informed the fixture choice. It does not reproduce the VM scheduler. The app leaves shared device periods unchanged, and the test keeps the same frequency, level, interruption and retry limits.
 
@@ -218,6 +218,74 @@ The probe now requests 60 ms on the disposable devices where supported. This lea
 At 60 ms the [first Intel test](https://github.com/orvia-audio/orvia/actions/runs/52310121108/job/161779300766) and [its repeat](https://github.com/orvia-audio/orvia/actions/runs/52310121108/job/161782880077) passed at full gain and exhausted three takes each at half gain. In both runs the first two half-gain takes had source gaps. The last take had a clean source, but the receiver lost 160 ms and 120 ms respectively. The probe saw polling intervals as long as 129 ms. The engine reported dropped frames in both runs. Both removed the temporary drivers. The workflow now runs this same test on the uploaded Intel image on a fresh VM, separately from compilation and from the Apple silicon check.
 
 [The hosted Apple silicon test](https://github.com/orvia-audio/orvia/actions/runs/52294811272/job/161732133862) ran the native suite, exercised the older synchronization fallback and launched the packaged app. The same ARM artifact matched its published ZIP digest. The DMG with SHA-256 `eb39a7b281945da3b894491bdb5e4313ccde655e9c3b1fbc59784b62316fcf23` was tested on a physical M1 Pro, including ad hoc signing, architecture, minimum OS, duplicate activation, profile migration and shutdown. The fallback passed on that Mac too. A physical macOS 13 installation is still untested. Virtual routes and offline PCM comparisons do not measure hardware microphone latency.
+
+## Follow-up measurements
+
+These results compare the revision with [main at 727a0a9](https://github.com/orvia-audio/orvia/commit/727a0a99ee970728ad040e6157c4a89794515119). The tables above describe the initial port.
+
+### Windows DeepFilterNet3
+
+The x86 path reuses a set of convolution weights across two neighboring frequency bins and evaluates four independent 16-column projections together. It preserves accumulation order and rounding. The existing CPU check selects the new kernels only with AVX2, FMA and F16C. Other CPUs retain the portable paths. Both Windows builds use Blood 0.0.25, generic CPU targeting and optimization level 3.
+
+The [Windows Server 2022 run](https://github.com/orvia-audio/orvia/actions/runs/52454099653/job/162266998998) used an EPYC 7763, logical CPU 1 and Clang 20.1.8. The [benchmark step](https://github.com/orvia-audio/orvia/blob/f42c55b2081bb727de9a97616fe66a7526a10605/.github/workflows/windows.yml#L20-L109) checked the input hashes, compared the rendered audio and meter bytes, warmed up each build and alternated the two binaries for 36 pairs per condition. Each entry below is the median of 36 per-render percentiles in µs. Each render includes 1,400 blocks of 10 ms. The first 100 blocks count towards correctness only.
+
+| Channels | Meters | Main p50 → revised | Change | Main p99 → revised | Change | Faster pairs p50 / p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Independent | Off | 249.40 → 233.90 | −6.2% | 279.75 → 259.60 | −7.2% | 36 / 31 |
+| Independent | On | 250.00 → 234.40 | −6.2% | 277.55 → 259.50 | −6.5% | 36 / 25 |
+| Mirrored | Off | 159.60 → 151.00 | −5.4% | 179.00 → 173.10 | −3.3% | 36 / 25 |
+| Mirrored | On | 160.20 → 151.70 | −5.3% | 177.95 → 171.10 | −3.8% | 36 / 27 |
+
+The [per-round data](measurements/windows-dfn3.csv) also cover the Windows 11 desktop above. Each condition ran in all six orders of the original release (R), main (M) and revised (C), six times each. For independent channels with meters off, p50 was 297.85 → 305.50 → 284.05 µs. That puts the revision 4.6% below the original release. The corresponding p99 was 1,411.70 → 2,249.20 → 1,698.80 µs. The revision beat the release in only 18 of 36 p99 comparisons. On mirrored audio with meters off, both percentiles rose relative to main on the busy desktop (213.15 → 219.55 and 1,403.40 → 2,029.25 µs). These wall times include descheduling. The independent runner shows a consistent reduction in typical block cost. Tail latency under contention remains variable.
+
+A second desktop series (`loaded`) used the same balanced orders with a new random seed and collected `QueryProcessCycleTime` for each full process. Median cycles fell by 5.5–14.1% against main across the four conditions. This includes startup, processing and output. Under heavy contention, independent audio with meters on still went from 11.89 to 15.47 ms at p99. Both exceeded the 10 ms block duration. The cycle counts and the paired block times measure different quantities.
+
+To test sensitivity to scheduling we ran 36 more rounds on logical CPU 4 (`scheduled`). We gave only the three measurement binaries the same Above Normal process priority and inserted a 550 ms pause before each launch. The shipping Windows priority is unchanged. Each cell gives the original release → main → revised in µs.
+
+| Channels | Meters | p50 | p99 |
+| --- | --- | ---: | ---: |
+| Independent | Off | 433.05 → 460.50 → 410.10 | 731.10 → 821.20 → 706.95 |
+| Independent | On | 443.35 → 464.85 → 410.75 | 861.65 → 784.45 → 709.50 |
+| Mirrored | Off | 280.25 → 299.25 → 274.30 | 539.65 → 543.20 → 502.30 |
+| Mirrored | On | 283.60 → 303.00 → 278.10 | 502.00 → 564.85 → 510.20 |
+
+All four p50 and p99 values were lower than main in this series. Compared with the original release, p50 fell by 1.9–7.4%. For mirrored audio with meters on, p99 rose by 1.6%. Host load changed between series, so compare the three builds within each series.
+
+All 28 [signal checks](#did-the-audio-change) matched main numerically on Windows and Apple silicon. The Windows PCM and meter files also matched main byte for byte. Against the original Windows processor the maximum absolute errors were 3.786e−6 for PCM and 3.022e−6 for meters. DeepFilterNet3 still introduces 1,440 frames of delay.
+
+### macOS audio interruptions
+
+The [earlier Intel job](https://github.com/orvia-audio/orvia/actions/runs/52341853275/job/162240607386) recorded a 120 ms gap. Its counters alone cannot locate it. In later runs we measured a tone at the source, the engine's capture and playback callbacks and the receiver. Each run also played and recorded directly on both temporary BlackHole devices with the engine stopped. The first probes used 2,880 frames (60 ms) while the engine's callbacks were 512 frames (10.67 ms). We then kept both clients at the 512-frame default.
+
+| Observation before the final queue adjustment | What it establishes |
+| --- | --- |
+| [Apple silicon, 512 frames](https://github.com/orvia-audio/orvia/actions/runs/52456919701/job/162278793105) had a 13.33 ms source gap, a 2.67 ms receiver gap and a discontinuous sample clock in the direct control. | Interruptions occur on the runner with Orvia stopped. |
+| Later in the same run, both reference channels stayed continuous. Observed worker writes were up to 53 ms apart. The engine lacked 361 frames and both its output and the receiver lost 7.52 ms. | The application also ran out of queued audio while its device callbacks continued. Worker scheduling can be a trigger. |
+| [Intel, 512 frames](https://github.com/orvia-audio/orvia/actions/runs/52456919701/job/162278793162) had no missing or dropped frames and at most 0.02 ms of silence in the samples returned by the app. Its playback callbacks were up to 24 ms apart. The receiver lost one 10.67 ms period. | Continuity at the callback boundary cannot guarantee that the device delivers every period. |
+| [Intel, earlier probe](https://github.com/orvia-audio/orvia/actions/runs/52455223672/job/162273129784) measured 203 ms between observations of worker progress and 119.21 ms of silence at both output and receiver, with the input intact. | Keeping the process active alone did not prevent starvation. A pause this long also exceeds the input freshness limit. |
+
+A [paired scheduling check](https://github.com/orvia-audio/orvia/actions/runs/52457822479/job/162281656831) held the activity policy constant and toggled the worker's priority override. Neither policy guaranteed a clean take. During one failure the probe's independent 10 ms sleep lasted 248 ms, ending at host time 374,817 ms. The longest observed worker write interval was 246 ms, ending at 374,821 ms. Playback ran short. This supports a host scheduling delay as a trigger for application starvation. It does not establish that higher priority alone fixes the problem.
+
+After adjusting the short-period queue, the packaged [Intel](https://github.com/orvia-audio/orvia/actions/runs/52458718940/job/162284310305) and [Apple silicon](https://github.com/orvia-audio/orvia/actions/runs/52458718940/job/162284310341) builds each passed both gains on the first take. All measured windows passed on both channels. Both gain ratios were 0.5000 with zero missing and dropped frames. The Intel callback trace also captured a 27.50 ms silence at both input and output during the half-gain warm-up. This was outside the scored windows and already present in the input.
+
+Worker progress is sampled by device callbacks. The observed intervals include time waiting to be scheduled and do not measure CPU time spent processing a block. The traces cannot distinguish a specific driver failure from Core Audio or VM scheduling. We kept [independent checks](testing.md#isolating-audio-interruptions) on both Mac architectures. All four windows in both channels must now pass. The earlier rule accepted a [24.52 ms interruption](https://github.com/orvia-audio/orvia/actions/runs/52454099706/job/162269886122) confined to one window.
+
+### Device-free replay
+
+On a physical M1 Pro we used synthetic endpoints with the real engine, worker and gain processing. We alternated builds differing only in their queue code within each paired experiment. No microphone or audio driver was involved.
+
+- With 512-frame callbacks we paused the worker after two seconds. Two playback offsets (2 and 7 ms) and two gains (100% and 50%) each ran twice. The requested 44 ms sleep lasted 44–54 ms. Playback lost 303–790 frames in seven of eight main runs and zero frames in all eight revised runs. Neither build lost playback in four controls without the pause. In the first series both builds discarded 160 leftover input frames after the synthetic source ended at 380 callbacks. Ending at 390 callbacks, an exact number of 480-frame blocks, eliminated that input count in both builds.
+- At 2,880 frames, with playback offset by 25 ms and one capture delayed by 32 ms, main lost 624 frames at full gain and 622 at half gain. The revised queue lost zero in both cases. The respective amplitudes were 0.24994 and 0.12497. Neither build lost frames without the injected delay or with playback offset by 35 ms and delayed once by 36 ms.
+
+For reproducible timing we also advanced a virtual clock through the actual queue implementation. A clean schedule has zero missing and dropped frames.
+
+- At 512 frames, [worker holds](measurements/mac-worker.csv) ranged from 5 to 150 ms in 5 ms steps. We held the worker at the first input at or after two seconds, with playback offsets every eight frames. The 2,048 controls varied capture lag from 0 to 7 ms and playback lag from 0 to 3 ms. All controls passed both builds. With a 50 ms hold, the revised queue passed all 64 schedules and main passed none. At 55 ms, 54 of 64 passed after the change. A second sweep at 60 seconds used offsets every 32 frames and one no-delay control per offset. Together, the sweeps improved from 2,587 to 2,961 of 4,464 clean schedules. No previously clean schedule regressed.
+- The [late callback sweep](#late-device-callbacks) improved from 10,277 to 11,294 clean schedules out of 13,824. [By direction and delay](measurements/queue-delays.csv), this recovered 1,017 cases with no new failures. The other 2,530 still lost frames.
+- With both periods fixed at 2,880 frames, we varied the playback offset from 0 to 59 ms. After 4.2 seconds we delayed one capture or playback callback by 1–59 ms, skipped one or two calls on either side, or held the worker for 5–180 ms in 5 ms steps. Including a no-delay control per phase, 5,349 → 6,660 of 9,540 schedules passed. No previously clean schedule failed. For single delays up to 40 ms, this was 4,770 → 5,280 of 5,280.
+
+We also ran 192 two-minute schedules with the playback clock 100 ppm faster or slower. They covered eight offsets, processed and direct monitoring paths, and six input/output pairs (512/512, 480/512, 512/480, 441/512, 512/441 and 2,880/2,880 frames). All remained continuous without dropping frames.
+
+The larger buffers cost 75 KiB per live queue. In the 512-frame sweep, mean time from clock start to first audio increased from 58.58 to 79.92 ms. This extra reserve applies only to short processed routes on macOS. With both periods at 2,880 frames, the mean across eight phases rose from 132.25 to 159.25 ms. A stalled endpoint still expires samples older than 100 ms. These simulations measure queue behavior. They cannot estimate a hardware dropout rate or microphone latency.
 
 ## Reproduce the checks
 

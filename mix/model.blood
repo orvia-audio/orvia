@@ -1,6 +1,7 @@
 namespace mix
 
 shareable extern service Kernels {
+    fn first(history: [f32], taps: [f32], bias: [f32], mut out: [f32]) -> u32 = "orvia_first"
     fn phases(step: f32, mut out: [f32]) = "orvia_phases"
     fn gates(a: [f32], b: [f32], mut hidden: [f32]) -> u32 = "orvia_gates"
     fn activate(mut x: [f32]) -> u32 = "orvia_activate"

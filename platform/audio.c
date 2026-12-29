@@ -219,7 +219,7 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
         atomic_store_explicit(&s->read,r+take,memory_order_release);
         return;
     }
-    // Keep three blocks in reserve for normal periods. An oversized pair of
+    // Keep at least three blocks for normal periods. An oversized pair of
     // periods may span more than 100 ms even when both clocks are on time.
     // Allow that delay only while *both* endpoints keep delivering callbacks.
     const size_t period = w>r ? s->initial_frames : 0;
@@ -229,7 +229,7 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
     // The worker holds up to BLOCK-1 frames until a new input completes
     // the block. Protect short writes on routes already over 100 ms.
     // Direct monitoring has no block boundary.
-    if (period && n<=2*BLOCK && goal>STALL_MS*FRAMES_PER_MS && s->partial_block) goal+=BLOCK;
+    if (period%BLOCK && n<=2*BLOCK && goal>INPUT_LIMIT && s->processed) goal+=BLOCK;
     // With long capture periods a single late burst can exhaust the
     // one-block margin. Add up to three blocks on first start. Allow
     // 40 ms of playback jitter plus one tick for timestamp rounding.
@@ -256,9 +256,22 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
         s->playing = 0;
     }
     const int long_period = n>2*BLOCK || period>2*BLOCK;
-    const size_t target = n+3*BLOCK+1;
+    const size_t minimum = n+3*BLOCK+1;
+    size_t target = minimum;
+#ifdef __APPLE__
+    // Core Audio can keep both devices on time while the processing task
+    // misses several wakes. Reserve up to 60 ms on short processed routes.
+    // Leave room for one callback per device and round down to a whole
+    // worker block so a normal start still fits in the 100 ms budget.
+    if (period && !long_period && s->processed) {
+        const size_t ceiling = (INPUT_LIMIT-period-n)/BLOCK*BLOCK;
+        target = n+6*BLOCK+1;
+        if (target>ceiling) target=ceiling;
+    }
+#endif
+    const bool resuming = atomic_load(&s->started);
     size_t done = 0;
-    int ready = w-r >= target;
+    int ready = w-r >= (resuming ? minimum : target);
     // A long capture period can deliver several processor blocks at once.
     // Waiting for another entire playback callback can then overflow the
     // queue. Start partway through the first callback, using its already
@@ -268,7 +281,6 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
         const uint64_t elapsed = period+(now>first ? now-first : 0)*FRAMES_PER_MS;
         // After a real interruption resume promptly. The clock correction
         // below can rebuild the extra reserve without a longer silent prefix.
-        const bool resuming = atomic_load(&s->started);
         const size_t start = resuming && restart<goal ? restart : goal;
         done = elapsed<start ? start-elapsed : 0;
         ready = done<n && n-done<w-r;
@@ -391,7 +403,7 @@ uint64_t orvia_audio_forward(uint64_t input, uint64_t output, const void *buf, s
     // Include the tail that did not yet make a complete processor block.
     if (!dest->initial_frames) {
         dest->initial_frames=source->initial_frames;
-        dest->partial_block=source->initial_frames%BLOCK != 0;
+        dest->processed=true;
     }
     return orvia_audio_push(output,buf,len);
 }

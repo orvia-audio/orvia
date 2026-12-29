@@ -292,6 +292,41 @@ static void pending_bursts(void) {
     simulated_ms=0;
 }
 
+#ifdef __APPLE__
+// Both devices keep delivering 512 frames while processing pauses for
+// 50 ms. Test each relative phase in steps of eight frames.
+static void delayed_worker(void) {
+    enum { frames=512, pause_at=188*frames, resume=pause_at+50*48 };
+    Frame signal[frames], rendered[frames], block[BLOCK];
+    for (int i=0; i<frames; ++i) signal[i]=(Frame){.25f,-.25f};
+    for (size_t phase=0; phase<frames; phase+=8) {
+        simulated_ms=1000;
+        Stream *in=open_stream(1,1,NULL), *out=open_stream(0,1,NULL);
+        const uint64_t mic=(uint64_t)in, cable=(uint64_t)out;
+        for (size_t now=frames; now<=3*48000; now+=frames) {
+            simulated_ms=1000+now/48;
+            audio_capture(in,signal,frames,2);
+            if (now<pause_at || now+phase>=resume) {
+                if (now<resume && now>=pause_at) simulated_ms=1000+resume/48;
+                while (orvia_audio_counter(mic,3)>=BLOCK) {
+                    assert(orvia_audio_pull(mic,block,2*BLOCK,1)==BLOCK);
+                    assert(orvia_audio_forward(mic,cable,block,2*BLOCK)==BLOCK);
+                }
+            }
+            simulated_ms=1000+(now+phase)/48;
+            audio_playback(out,rendered,frames,2);
+            if (atomic_load(&out->started)) assert(!memcmp(signal,rendered,sizeof(signal)));
+            else assert(now+phase+frames<=4800);
+        }
+        assert(!orvia_audio_counter(cable,1) && !orvia_audio_counter(cable,2));
+        assert(!orvia_audio_counter(mic,2));
+        orvia_audio_close(mic);
+        orvia_audio_close(cable);
+    }
+    simulated_ms=0;
+}
+#endif
+
 static void resume_large_period(void) {
     enum { frames=1920 };
     Frame signal[frames], rendered[frames];
@@ -464,6 +499,9 @@ int main(void) {
     live_route();
     device_periods();
     pending_bursts();
+#ifdef __APPLE__
+    delayed_worker();
+#endif
     resume_large_period();
     interpolation_limit();
     stalled_large_period(0);

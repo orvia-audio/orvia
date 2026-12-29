@@ -16,6 +16,96 @@ on:
 permissions:
   contents: read
 jobs:
+  compare-dfn3:
+    runs-on: windows-2022
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 727a0a99ee970728ad040e6157c4a89794515119
+          path: reference
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Build both measurement binaries on the same runner
+        run: |
+          (Get-CimInstance Win32_Processor).Name
+          clang --version
+          python candidate/tools/prepare.py --compiler
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:PATH = (Resolve-Path candidate/target/blood/bin).Path + ";" + $env:PATH
+          foreach ($dir in 'reference', 'candidate') {
+            Push-Location $dir
+            blood pkg fetch
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            blood --frozen build measure.main --opt 3 -o ../$dir.exe
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+      - name: Alternate 36 pairs, checking the decoded input and every render
+        working-directory: candidate
+        run: |
+          'imageio-ffmpeg==0.6.0 --hash=sha256:02fa47c83703c37df6bfe4896aab339013f62bf02c5ebf2dce6da56af04ffc0a' | Set-Content target/decoder.txt
+          python -m pip install --no-deps --only-binary=:all: --require-hashes -r target/decoder.txt --target target/decoder
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/decoder/imageio_ffmpeg/binaries/ffmpeg*.exe target/ffmpeg.exe
+          $env:PATH = (Resolve-Path target).Path + ";" + $env:PATH
+          @'
+          import csv, hashlib, random, statistics, tempfile
+          from pathlib import Path
+          from bench.compare import make_inputs, render, pin
+
+          pin(1)
+          inputs = Path("target/paired")
+          inputs.mkdir()
+          make_inputs(inputs, None)
+          for row in csv.DictReader(Path("docs/measurements/inputs.csv").open()):
+              assert hashlib.sha256((inputs / row["test_case"]).read_bytes()).hexdigest() == row["sha256"]
+          variants = ["reference", "candidate"]
+          cases = [(src, meters) for src in ("keyboard","stereo") for meters in (0,1)]
+          seen = {}
+          def sample(build, src, meters):
+              out = inputs/"out"
+              a, b = render(Path("..",build+".exe").resolve(), inputs/src, "dfn", meters, out)
+              pcm = hashlib.sha256(out.read_bytes()).digest()
+              assert seen.setdefault(src, pcm) == pcm
+              if meters:
+                  levels = hashlib.sha256((inputs/"out.meters").read_bytes()).digest()
+                  assert seen.setdefault(src+".meters", levels) == levels
+              return a, b
+
+          for case in cases:
+              for v in variants:
+                  sample(v, *case)
+          rng = random.Random(390)
+          records = []
+          for r in range(36):
+              rng.shuffle(cases)
+              for src, meter in cases:
+                  for i, v in enumerate(variants if r%2==0 else variants[::-1]):
+                      records.append([r+1,src,meter,i+1,v,*sample(v,src,meter)])
+          with open("target/paired.csv","w",newline="") as out:
+              writer = csv.writer(out,lineterminator="\n")
+              writer.writerow(["round","source","metered","position","build","p50_ns","p99_ns"])
+              for row in records:
+                  writer.writerow(row)
+                  print("DFN3,"+",".join(map(str,row)))
+          for src, meter in cases:
+              for v in variants:
+                  timings = [(a,b) for _,s,m,_,k,a,b in records if (s,m,k)==(src,meter,v)]
+                  print("SUMMARY",src,meter,v,*[statistics.median(x) for x in zip(*timings)])
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Windows-DFN3-pairs
+          path: candidate/target/paired.csv
+          if-no-files-found: error
+
   build:
     runs-on: windows-2022
     env:

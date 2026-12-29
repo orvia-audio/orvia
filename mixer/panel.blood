@@ -67,6 +67,7 @@ struct Panel {
     take: Clip = Clip {}
     route: str = ""
     engine_version: str = ""
+    stream_started: Option<desktop.Stamp> = .None
     spectrum: bool = false
     band: Option<u64> = .None
     pending: Vec<Msg> = []

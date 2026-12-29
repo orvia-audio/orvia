@@ -34,7 +34,10 @@ test "status and event formats interoperate with existing clients" {
     status.signal.peaks.push([5,7])
     let text = std.json.encode<Status>(status)
     assert text.contains("[[5,7]]")
+    assert !text.contains("stream_started")
     assert std.json.decode<Status>(text)? == status
+    status.stream_started = .Some(Stamp.from_ns(12345678901))
+    assert std.json.decode<Status>(std.json.encode<Status>(status))? == status
     assert Event.RouteError("missing").wire() == r#"{"route_error":"missing"}"#
     assert Event.Stopped.wire() == r#""stopped""#
     let entry = Entry { timestamp: "1", event: Event.Noise(.None).wire() }

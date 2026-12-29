@@ -104,7 +104,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
     let observation = Observation {}
     let default_input = DefaultInput { next: std.perf.now_ns()+2000000000 }
     let running = true
-    let streaming = false
+    let started: Option<desktop.Stamp> = .None
     loop {
         let .Some(data) = s.settings() else { break }
         if !data.same_route(initial) { break }
@@ -116,18 +116,18 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
         if changed || !route.devices.healthy() {
             // A backend can report a disconnect before the first poll.
             // Only reconnect immediately if we already ran the menu loop.
-            if !streaming { fail desktop.Unavailable { message: "Reconnecting microphone" } }
+            if started is .None { fail desktop.Unavailable { message: "Reconnecting microphone" } }
             s.log.record(.Reconnecting)
             s.message = "Reconnecting microphone"
             break
         }
-        if !streaming {
+        let time = desktop.wall_ns()
+        if started is .None {
             let name = "${route.input.name} → ${route.output.name}"
             s.message = "Streaming · $name"
             s.log.record(.Streaming(name))
-            streaming = true
+            started = .Some(desktop.Stamp.from_ns(time))
         }
-        let time = desktop.wall_ns()
         let view = interests(s.dir,time,true)
         let trial = desktop.audition(s.dir)
         let ack: Option<desktop.Stamp> = .None
@@ -141,6 +141,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
         observation.update(snap,view.spectrum,std.perf.now_ns())
         let report = desktop.Status {
             observed: desktop.Stamp {}
+            stream_started: started
             monitoring: monitor.devices.input != 0
             monitor_error: monitor.error.clone()
             audition: if snap.applied { ack } else { .None }

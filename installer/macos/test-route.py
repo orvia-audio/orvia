@@ -185,9 +185,10 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        # Artifacts lose their executable bits. Use the same universal
+        # binaries on each host without invoking the compiler on a fresh VM.
         for name in ("test-tone", "tone"):
-            run("clang", "-O2", "-std=c23", "-Wall", "-Wextra", "-Werror", f"installer/macos/{name}.c",
-                "-framework", "CoreAudio", "-framework", "CoreFoundation", "-o", work / name)
+            run("install", "-m", "755", Path("target/mac-probes") / name, work / name)
         # The negative cases deliberately produce warnings for bad signals.
         run(work / "test-tone", stderr=subprocess.PIPE)
         tone = work / "tone"

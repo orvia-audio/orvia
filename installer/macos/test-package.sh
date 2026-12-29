@@ -16,8 +16,17 @@ ditto "$volume/Orvia.app" "$app"
 diskutil eject "$volume"
 mounted=0
 codesign --verify --deep --strict "$app"
+if [[ ${3:-} == --rosetta ]]; then
+    # Translate only the Intel executables. Keep the reference probe native.
+    test "$(uname -m)" = arm64
+    test "$(/usr/bin/arch -x86_64 /usr/sbin/sysctl -n sysctl.proc_translated)" = 1
+fi
 for file in "$app/Contents/MacOS/"*; do
-    lipo "$file" -verify_arch "$(uname -m)"
+    if [[ ${3:-} == --rosetta ]]; then
+        test "$(lipo -archs "$file")" = x86_64
+    else
+        lipo "$file" -verify_arch "$(uname -m)"
+    fi
     otool -l "$file" | grep -E 'minos 13\.0$'
 done
 python3 tests/launch.py "$app/Contents/MacOS/orvia"

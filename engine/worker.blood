@@ -62,10 +62,13 @@ struct Exchange {
 
 // The two device callbacks never take this lock. The processing worker
 // holds it only to read settings and deposit the latest display samples.
-fn Exchange.accept(mut e: Exchange, request: Request, samples: [f32], levels: mix.Levels, stamp: u64) {
+fn Exchange.accept(mut e: Exchange, request: Request, samples: [f32], levels: mix.Levels, stamp: u64,
+                   contiguous: bool = true) {
     e.applied = .Some(request.controls)
     if request.meters && e.request.meters { e.history.add(levels,stamp) }
     if request.spectrum && e.request.spectrum && e.filled < e.samples.len() {
+        // Never stitch a spectrum window across a missed observation.
+        if !contiguous { e.filled = 0 }
         if e.filled == 0 { e.start = stamp }
         let n = std.num.min(samples.len(),e.samples.len()-e.filled)
         for i in 0..n { e.samples[e.filled+i] = samples[i] }
@@ -100,20 +103,31 @@ fn Exchange.snapshot(mut e: Exchange, next: Request) -> Snapshot {
     result
 }
 
-fn process(input: u64, output: u64, shared: std.sync.Mutex<Exchange>) needs { desktop.Audio, mix.Kernels } {
-    desktop.Audio.worker(input,output,1)
-    defer desktop.Audio.worker(input,output,0)
-    let current = shared.with { mut e => e.request.controls }
+fn process(move args: (Pair,std.sync.Shared<std.sync.Mutex<Exchange>>)) needs { desktop.Audio, mix.Kernels } {
+    let (devices,shared) = move args
+    defer std.sync.Shared.release_mutex(move shared)
+    let input = devices.input
+    let output = devices.output
+    let request = shared.with_mutex { mut e => e.request }
+    let current = request.controls
     let processor = mix.Processor.new(current)
     let block = [0.0f32; 960]
+    let contiguous = true
+    desktop.Audio.worker(input,output,1)
+    defer desktop.Audio.worker(input,output,0)
     loop {
         let n = desktop.Audio.pull(input,mut block,1)
-        let request = shared.with { mut e => e.request }
+        // A snapshot may be allocating a new spectrum buffer. Don't make
+        // the audio thread wait for it to finish before processing a block.
+        let next = shared.try_with_mutex { mut e => e.request }
+        request = next ?? request
         if request.stop { break }
         if n != mix.BLOCK { continue }
         let c = request.controls
         if current.method != c.method || current.average != c.average {
+            desktop.Audio.worker(input,output,0)
             processor = mix.Processor.new(c)
+            desktop.Audio.worker(input,output,1)
         } else if current.tone != c.tone || current.limit_db != c.limit_db {
             processor.adjust(c.tone,c.limit_db)
         }
@@ -121,8 +135,23 @@ fn process(input: u64, output: u64, shared: std.sync.Mutex<Exchange>) needs { de
         let levels = processor.process(mut block,request.meters)
         let _ = desktop.Audio.forward(input,output,block)
         let stamp = std.perf.now_ns()
-        shared.with { mut e => e.accept(request,block,levels,stamp) }
+        let delivered = shared.try_with_mutex { mut e => e.accept(request,block,levels,stamp,contiguous) }
+        contiguous = delivered is .Some(_)
     }
+}
+
+test "a missed observation restarts only the incomplete spectrum window" {
+    let request = Request { controls: mix.Controls {}, spectrum: true }
+    let e = Exchange { request }
+    let _ = e.snapshot(request)
+    e.accept(request,[0.5f32; 960],mix.Levels {},10)
+    e.accept(request,[0.25f32; 960],mix.Levels {},30,false)
+    assert e.start == 30 && e.filled == 960 && e.samples[0] == 0.25
+    for i in 0..17 { e.accept(request,[0.25f32; 960],mix.Levels {},40+i) }
+    e.accept(request,[0.5f32; 960],mix.Levels {},90,false)
+    let snap = e.snapshot(request)
+    assert snap.start == 30 && snap.window.len() == mix.WINDOW*2
+    for v in snap.window { assert v == 0.25 }
 }
 
 test "waveform retains two seconds, expires stale peaks and measures half a second of energy" {

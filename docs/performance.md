@@ -285,12 +285,18 @@ At the next revision, [one Intel VM](https://github.com/orvia-audio/orvia/action
 
 In a [later run](https://github.com/orvia-audio/orvia/actions/runs/52467864768/job/162315581595), both Intel controls lost source audio. The [second Intel host](https://github.com/orvia-audio/orvia/actions/runs/52467864768/job/162316104116) had 12 sample-time jumps on each loop during its first control and more gaps on the second. Neither host started the engine for the route test. [Apple silicon](https://github.com/orvia-audio/orvia/actions/runs/52467864768/job/162315581637) passed both gains with no queue errors. This led us to use [a separate host pool](testing.md#isolating-audio-interruptions) when an Intel host cannot supply the reference signal.
 
+In a [translated Intel run](https://github.com/orvia-audio/orvia/actions/runs/52470603758/job/162324888509), both controls with Orvia stopped were clean. During the second full-gain take the source and sample clocks stayed continuous, but the receiver lost 44.62 ms and the engine's missing count grew by 2,492 frames. During that take the probe's 10 ms sleep reached 327 ms. The 128 ms maximum interval between observed worker writes occurred earlier, during the first take. [The same translated build](https://github.com/orvia-audio/orvia/actions/runs/52470599213/job/162323983767) passed on another host with a gain ratio of 0.4999 and no queue errors. We kept the failure and moved processing off the shared thread pool.
+
 ### Device-free replay
 
 On a physical M1 Pro we used synthetic endpoints with the real engine, worker and gain processing. We alternated builds differing only in their queue code within each paired experiment. No microphone or audio driver was involved.
 
 - With 512-frame callbacks we paused the worker after two seconds. Two playback offsets (2 and 7 ms) and two gains (100% and 50%) each ran twice. The requested 44 ms sleep lasted 44–54 ms. Playback lost 303–790 frames in seven of eight main runs and zero frames in all eight revised runs. Neither build lost playback in four controls without the pause. In the first series both builds discarded 160 leftover input frames after the synthetic source ended at 380 callbacks. Ending at 390 callbacks, an exact number of 480-frame blocks, eliminated that input count in both builds.
 - At 2,880 frames, with playback offset by 25 ms and one capture delayed by 32 ms, main lost 624 frames at full gain and 622 at half gain. The revised queue lost zero in both cases. The respective amplitudes were 0.24994 and 0.12497. Neither build lost frames without the injected delay or with playback offset by 35 ms and delayed once by 36 ms.
+
+The queue comparisons above preceded the switch to a dedicated worker. We then repeated the 512-frame experiment on that worker with waveform and spectrum observers. Ten runs across both offsets covered full gain, 44 ms pauses at both gains, DeepFilterNet3 with a 44 ms pause and switching suppression on and off. All had zero missing and dropped frames. With suppression off the longest near-silence after warm-up was 0.021 ms. DeepFilterNet3 suppressed the test tone, so we used only queue counters for the filtered periods.
+
+On the M1 Pro, 50 cycles of enabling and releasing the deadline restored the standard scheduling policy. The worker's pthread QoS class still changed from 21 to 0. With the request forced to fail, 50 fallback cycles left the class unchanged. The thread that started the worker retained its QoS class in both cases. These checks verify isolation and cleanup. They do not quantify how often scheduling delays occur.
 
 For reproducible timing we also advanced a virtual clock through the actual queue implementation. A clean schedule has zero missing and dropped frames.
 

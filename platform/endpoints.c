@@ -20,6 +20,10 @@
 #endif
 
 #ifndef _WIN32
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread.h>
 #include <pthread/qos.h>
 void *audio_begin_activity(void);
 void audio_end_activity(void *token);
@@ -40,7 +44,7 @@ typedef struct {
     Timing timing;
     atomic_bool recording;
     uint64_t missing, dropped;
-    bool trace, measured;
+    bool trace, measured, deadline;
 } AppleDevice;
 
 static void trace_worker(Stream *s, bool running) {
@@ -56,19 +60,43 @@ static void trace_worker(Stream *s, bool running) {
     }
 }
 
-// A live route depends on this pooled thread for every 10 ms block. The
-// thread must regain its original priority before returning to the pool.
+// This dedicated worker processes 480 frames at 48 kHz. Request 1 ms
+// of CPU time in a 2 ms window per block. The device callbacks keep their
+// own policies and never wait for this thread. All units here are absolute
+// Mach ticks, including on Apple silicon where one tick is not 1 ns.
+static bool request_deadline(void) {
+    mach_timebase_info_data_t clock;
+    if (mach_timebase_info(&clock)!=KERN_SUCCESS || !clock.numer) return false;
+    const uint64_t ms=1000000ull*clock.denom/clock.numer;
+    if (!ms || ms>UINT32_MAX/10) return false;
+    thread_time_constraint_policy_data_t policy={
+        .period=(uint32_t)(10*ms), .computation=(uint32_t)ms,
+        .constraint=(uint32_t)(2*ms), .preemptible=TRUE
+    };
+    return thread_policy_set(pthread_mach_thread_np(pthread_self()),THREAD_TIME_CONSTRAINT_POLICY,
+                             (thread_policy_t)&policy,THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS;
+}
+
 void orvia_audio_worker(uint64_t input, uint64_t output, uint32_t running) {
     AppleDevice *apple=((Stream*)input)->backend;
     if (running) {
         apple->activity=audio_begin_activity();
-        apple->priority=pthread_override_qos_class_start_np(pthread_self(),QOS_CLASS_USER_INTERACTIVE,0);
+        apple->deadline=request_deadline();
+        if (!apple->deadline)
+            apple->priority=pthread_override_qos_class_start_np(pthread_self(),QOS_CLASS_USER_INTERACTIVE,0);
+    } else if (apple->deadline) {
+        thread_standard_policy_data_t standard={0};
+        thread_policy_set(pthread_mach_thread_np(pthread_self()),THREAD_STANDARD_POLICY,
+                          (thread_policy_t)&standard,THREAD_STANDARD_POLICY_COUNT);
+    } else if (apple->priority) {
+        pthread_override_qos_class_end_np(apple->priority);
+        apple->priority=NULL;
     }
     trace_worker((Stream*)input,running!=0);
     trace_worker((Stream*)output,running!=0);
-    if (!running) {
-        if (apple->priority) pthread_override_qos_class_end_np(apple->priority);
-        if (apple->activity) audio_end_activity(apple->activity);
+    if (!running && apple->activity) {
+        audio_end_activity(apple->activity);
+        apple->activity=NULL;
     }
 }
 
@@ -192,6 +220,7 @@ void audio_stop(Stream *s) {
 #ifndef _WIN32
     AppleDevice *apple=s->backend;
     if (apple->measured) {
+        if (s->input) fprintf(stderr,"Engine worker deadline request: %s\n",apple->deadline ? "accepted" : "fallback");
         const Timing *t=&apple->timing;
         fprintf(stderr, "Engine %s: %llu frames, callbacks %u..%u, longest interval %llu ms at %llu, "
                 "worker progress interval %llu ms at %llu, longest near-silence after start %.2f ms at %llu, "

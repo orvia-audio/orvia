@@ -97,7 +97,7 @@ fn Supervisor.wait(mut s: Supervisor, observed: bool) -> bool needs { std.sys.Fs
     true
 }
 
-fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings, bus: std.sync.Mutex<Exchange>) -> bool
+fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings, bus: std.sync.Shared<std.sync.Mutex<Exchange>>) -> bool
         needs { std.sys.Clock, std.sys.Fs, desktop.Audio, Tray, desktop.Shell } {
     let monitor = Monitor {}
     let observation = Observation {}
@@ -129,7 +129,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
             ack = .Some(a.started)
         }
         let request = Request { controls: data.controls(), meters: view.waveform, spectrum: view.spectrum }
-        let snap = bus.with { mut e => e.snapshot(request) }
+        let snap = bus.with_mutex { mut e => e.snapshot(request) }
         monitor.update(data,route.output,now)
         observation.update(snap,view.spectrum,std.perf.now_ns())
         let report = desktop.Status {
@@ -152,24 +152,32 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
 }
 
 fn Supervisor.serve(mut s: Supervisor, route: Route, settings: desktop.Settings) -> bool
-        needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, desktop.Audio, Tray, desktop.Shell, mix.Kernels } {
-    let bus = std.sync.Mutex.new(Exchange { request: Request { controls: settings.controls() } })
-    let input = route.devices.input
-    let output = route.devices.output
+        needs { std.sys.Clock, std.sys.Fs, std.sys.Threads, desktop.Audio, Tray, desktop.Shell, mix.Kernels } {
+    // A Mach time constraint can permanently opt a thread out of pthread
+    // QoS. Use a dedicated thread and join it before closing either device.
+    let bus = std.sync.Shared.new_mutex(Exchange { request: Request { controls: settings.controls() } })
+    let args = (route.devices,bus.share())
+    let options = std.sys.Thread.Options { name: .Some("Orvia audio"), stack_bytes: .Some(8*1024*1024) }
     let running = true
-    scope {
-        let worker = fork { process(input,output,bus) }
-        running = s.stream(route,settings,bus)
-        bus.with { mut e => e.request.stop = true }
-        std.tasks.Task.join_ok(move worker)
+    match std.sys.Thread.spawn(move args,options,process) {
+        .Ok(worker) => {
+            running = s.stream(route,settings,bus)
+            bus.with_mutex { mut e => e.request.stop = true }
+            std.sys.Thread.join(move worker)
+        }
+        .Err(problem) => {
+            let (_,other) = move problem.arg
+            std.sync.Shared.release_mutex(move other)
+            s.report("Cannot start audio processing")
+        }
     }
-    let _ = std.sync.Mutex.into_inner(move bus)
+    std.sync.Shared.release_mutex(move bus)
     route.devices.close()
     running
 }
 
 fn supervise(dir: str, stop_path: str) needs {
-    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, desktop.Audio, Tray, desktop.Shell, mix.Kernels
+    std.sys.Fs, std.sys.Clock, std.sys.Threads, desktop.Audio, Tray, desktop.Shell, mix.Kernels
 } {
     let s = Supervisor { dir: dir.clone(), stop_path: stop_path.clone(), log: Log.open(dir), system_ja: desktop.Shell.japanese() != 0 }
     defer Tray.close()

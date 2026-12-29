@@ -251,6 +251,15 @@ To test sensitivity to scheduling we ran 36 more rounds on logical CPU 4 (`sched
 
 All four p50 and p99 values were lower than main in this series. Compared with the original release, p50 fell by 1.9–7.4%. For mirrored audio with meters on, p99 rose by 1.6%. Host load changed between series, so compare the three builds within each series.
 
+We also [paced independent stereo input](measurements/windows-paced.csv) at one 480-frame block every 10 ms on the busy desktop. We kept normal priority with no CPU pinning. Each condition used 12 pairs of 14-second renders, six in each order. A high-resolution waitable timer waited for the next target on a fixed schedule. We recorded processing time, worker thread cycles, wake-up delay and time from target to completion. The first 100 blocks of each render were excluded from timing. Audio and meter bytes matched the unpaced reference throughout.
+
+| Meters | Main p50 → revised (µs) | Main p99 → revised (µs) | p99 thread cycles | Completions over 10 ms from target |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 691.20 → 652.30 | 1,651.10 → 1,665.05 | −1.5% | 41 → 41 |
+| On | 697.70 → 648.40 | 1,609.35 → 1,710.45 | −1.8% | 28 → 12 |
+
+Median processing time fell by 5.6–7.1%. The p99 wall time rose by 0.8–6.3% despite lower p99 thread cycles. Percentiles summarize the 12 per-render estimates. Completion counts include wake-up delay across 15,600 measured blocks per build and condition. The test uses no device or queue. A late completion alone does not establish an audible dropout.
+
 All 28 [signal checks](#did-the-audio-change) matched main numerically on Windows and Apple silicon. The Windows PCM and meter files also matched main byte for byte. Against the original Windows processor the maximum absolute errors were 3.786e−6 for PCM and 3.022e−6 for meters. DeepFilterNet3 still introduces 1,440 frames of delay.
 
 ### macOS audio interruptions
@@ -273,6 +282,8 @@ Worker progress is sampled by device callbacks. The observed intervals include t
 The same revision ran on two more Intel hosts. The [PR run](https://github.com/orvia-audio/orvia/actions/runs/52460589286/job/162294254964) passed both gains with zero missing and dropped frames, even with 65 ms between observed writes. The [branch run](https://github.com/orvia-audio/orvia/actions/runs/52460528790/job/162290715340) logged 17 source and 15 receiver sample-time jumps before starting Orvia. All three full-gain takes had source gaps. The probe's independent sleep reached 341 ms. The [control check](testing.md#isolating-audio-interruptions) now requires a clean recording before launching the engine.
 
 At the next revision, [one Intel VM](https://github.com/orvia-audio/orvia/actions/runs/52464877741/job/162304944359) had five source clock jumps in each of two controls. The [replacement VM](https://github.com/orvia-audio/orvia/actions/runs/52464877741/job/162305782451) passed one control after a 10.67 ms interruption, then lost 10.67, 10.67 and 29.50 ms at the source across the three full-gain takes. Playback also ran short by 3,116 frames. That test failed. [The same revision on another Intel VM](https://github.com/orvia-audio/orvia/actions/runs/52464868703/job/162305038911) passed the control and both gains on the first take with no queue errors. A single clean control after an interruption was a poor predictor of the next two recordings. CI now checks for two consecutive clean controls after any initial interruption.
+
+In a [later run](https://github.com/orvia-audio/orvia/actions/runs/52467864768/job/162315581595), both Intel controls lost source audio. The [second Intel host](https://github.com/orvia-audio/orvia/actions/runs/52467864768/job/162316104116) had 12 sample-time jumps on each loop during its first control and more gaps on the second. Neither host started the engine for the route test. [Apple silicon](https://github.com/orvia-audio/orvia/actions/runs/52467864768/job/162315581637) passed both gains with no queue errors. This led us to use [a separate host pool](testing.md#isolating-audio-interruptions) when an Intel host cannot supply the reference signal.
 
 ### Device-free replay
 

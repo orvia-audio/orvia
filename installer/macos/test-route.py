@@ -64,6 +64,8 @@ def read_probe(probe, observe=None):
         if select.select([probe.stdout], [], [], .5)[0]:
             line = probe.stdout.readline()
             if line:
+                if line.startswith("failed "):
+                    raise RuntimeError(f"Tone measurement failed with status {line.split()[1]}")
                 return line.strip()
             raise RuntimeError(f"Tone measurement failed with status {probe.wait(timeout=5)}")
     raise TimeoutError("Tone measurement timed out")
@@ -76,6 +78,7 @@ def test(engine, work, tone):
             if read_probe(probe) != "ready":
                 raise RuntimeError("Unexpected response from the tone generator")
             check_gain(engine, work, probe)
+            print(0, file=probe.stdin, flush=True)
             if probe.wait(timeout=5) != 0:
                 raise RuntimeError(f"Tone generator exited with status {probe.returncode}")
         finally:

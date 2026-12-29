@@ -272,7 +272,7 @@ static int session(Loop *a, Loop *b) {
     fprintf(stderr, "Control: direct Core Audio on both devices, engine not running\n");
     int control = measure(a, b, 0);
     if (control == incomplete) return 2;
-    if (control != pass) fprintf(stderr, "::warning::Direct control interrupted without Orvia\n");
+    if (control != pass) fprintf(stderr, "::warning::Direct control failed without Orvia\n");
     atomic_store(&b->generate, false);
     puts("ready");
     fflush(stdout);
@@ -298,6 +298,14 @@ int main(int argc, char **argv) {
     for (int i = 0; i < cycle; ++i) tone[i] = .25 * sin(i * 440 * (2 * M_PI / rate));
     Loop a = {.device = ids[0], .channels = 16}, b = {.device = ids[1], .channels = 2};
     int result = session(&a, &b);
+    // Keep injecting until the worker stops. Otherwise the diagnostic
+    // trace would report shutdown silence as the longest interruption.
+    if (result) {
+        printf("failed %d\n", result);
+        fflush(stdout);
+    }
+    int command;
+    if (scanf("%d", &command) != 1 || command != 0) result = 5;
     stop(&b);
     stop(&a);
     return result;

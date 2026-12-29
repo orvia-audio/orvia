@@ -18,6 +18,7 @@ fn Panel.listen_preview(mut s: Panel, now: u64) needs { desktop.Audio, Storage, 
 fn Panel.guide_step(mut s: Panel, now: u64) needs { desktop.Audio, Storage, std.sys.Fs, std.sys.Clock } {
     if s.guide.stage is .Intro | .Failed { return }
     if !s.guide.valid(s.prefs) { s.failed(s.changed()); return }
+    if s.guide.busy() && !s.same_source(s.status) { s.failed(s.route_changed()); return }
     if s.guide.trial is .Some(issued) {
         if !s.refresh_trial(now) { s.failed(s.changed()); return }
         let acknowledged = s.status is .Some(st) && st.audition == Option.Some(issued)
@@ -101,4 +102,25 @@ fn Panel.tick_guide(mut s: Panel, now: u64) -> bool needs { desktop.Audio, Stora
     s.guide_step(now)
     stage != s.guide.stage || cue != s.capture.reader.ready() ||
         room != (s.capture.duration() >= 0.5) || playing != s.player.active()
+}
+
+test "a reconnected stream cancels setup and revokes its temporary mix" {
+    provide { std.sys.Host, std.os.Libc, Storage, desktop.Audio } {
+        let dir = std.os.temp_dir("/tmp","orvia_setup")?
+        let s = Panel { dir: dir.clone(), guide: Guidance { kind: .Tone, stage: .Room } }
+        defer {
+            let _ = desktop.remove(s.trial_path())
+            let _ = try std.os.rmdir(dir)
+        }
+        let now = std.perf.now_ns()
+        assert s.refresh_trial(now) && desktop.exists(s.trial_path())
+        let st = desktop.Status { message: "Streaming", observed: desktop.Stamp.from_ns(50),
+                                  stream_started: .Some(desktop.Stamp.from_ns(10)), audition: s.guide.trial }
+        s.track_source(st)
+        st.stream_started = .Some(desktop.Stamp.from_ns(20))
+        s.status = .Some(move st)
+        s.guide_step(now)
+        assert s.guide.stage is .Failed && s.guide.failure == s.route_changed()
+        assert s.guide.trial is .None && !desktop.exists(s.trial_path())
+    }
 }

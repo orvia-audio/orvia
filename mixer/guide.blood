@@ -134,7 +134,9 @@ fn Panel.start_guide(mut s: Panel) needs { desktop.Audio, Storage, std.sys.Fs, s
         }
         return
     }
-    if !(s.status is .Some(st) && st.version == s.version && s.streaming()) {
+    if s.status is .Some(st) && st.version == s.version && s.streaming() {
+        s.track_source(st)
+    } else {
         s.failed(s.t("Connect the virtual output and start the matching audio engine.",
                      "仮想出力を接続し、同じバージョンの音声エンジンを起動してください。"))
         return

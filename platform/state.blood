@@ -117,6 +117,9 @@ pub struct Signal {
 @derive(Eq, std.Json)
 pub struct Status {
     window_observers: bool = false
+    // Stable for one open route, even when its display name or settings
+    // are shared by multiple microphones. Older engines omit this field.
+    @std.Json(omit_empty: true) stream_started: Option<Stamp> = .None
     signal: Signal = Signal {}
     @std.Json(omit_empty: true) spectrum: Option<mix.Spectrum> = .None
     monitoring: bool = false

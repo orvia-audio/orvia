@@ -70,15 +70,16 @@ pub fn c_text(b: [u8]) -> str {
 }
 
 pub fn devices() -> Vec<Device> needs { Audio } {
-    route_devices(.None)
+    route_devices(.None) ?? []
 }
 
-// A backend may return an empty list if this route cannot be opened.
+// None means the scan failed. A successful scan can return an empty list
+// when the requested output is absent or there are no usable devices.
 // Only the regular enumeration and classification can authorize a cable.
-pub fn route_devices(output: Option<str>) -> Vec<Device> needs { Audio } {
+pub fn route_devices(output: Option<str>) -> Option<Vec<Device>> needs { Audio } {
     let required = if output is .Some(id) { std.text.strip_prefix(id,backend()) ?? "" } else { "" }
     let list = Audio.list(required)
-    if list == 0 { return [] }
+    if list == 0 { return .None }
     defer Audio.free(list)
     let result = Vec.new<Device>()
     let id = [0u8; 1024]
@@ -99,7 +100,7 @@ pub fn route_devices(output: Option<str>) -> Vec<Device> needs { Audio } {
             result.push(Device { id: "${backend()}$raw", name: label, port: p, preferred: flags & 4 != 0, orvia })
         }
     }
-    result
+    .Some(move result)
 }
 
 fn nul_index(b: [u8]) -> u64 {

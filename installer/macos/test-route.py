@@ -117,8 +117,13 @@ def check_gain(engine, work, probe):
             lease.touch()
             if process.poll() is not None:
                 raise RuntimeError("The packaged engine exited early")
-            if status.exists() and "Streaming" in json.loads(status.read_text())["message"]:
-                break
+            if status.exists():
+                report = json.loads(status.read_text())
+                if report["message"].startswith("Streaming"):
+                    started = report.get("stream_started")
+                    if not started:
+                        raise RuntimeError("The engine did not identify the active stream")
+                    break
             time.sleep(.25)
         else:
             raise RuntimeError((state / "engine-log.txt").read_text())
@@ -132,8 +137,12 @@ def check_gain(engine, work, probe):
                 nonlocal previous
                 lease.touch()
                 report = json.loads(status.read_text())
-                if process.poll() is not None or "Streaming" not in report["message"]:
+                if process.poll() is not None or not report["message"].startswith("Streaming"):
                     raise RuntimeError("Engine lost the route during the tone")
+                # Reopening a route can reset both counters without changing
+                # its name. Both gains must come from the same open stream.
+                if report.get("stream_started") != started:
+                    raise RuntimeError("Engine reopened the route during the gain test")
                 counts = report["missing_frames"], report["dropped_frames"]
                 if counts != previous:
                     print(f"Gain {gain}%, engine missing {counts[0]}, dropped {counts[1]}", flush=True)
@@ -142,7 +151,9 @@ def check_gain(engine, work, probe):
                     previous = counts
 
             print(gain, file=probe.stdin, flush=True)
-            return float(read_probe(probe, observe))
+            level = float(read_probe(probe, observe))
+            observe()
+            return level
 
         normal = measure()
         settings["gain_percent"] = 50

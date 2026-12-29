@@ -23,22 +23,34 @@ fn Panel.begin_take(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } {
     let source = try desktop.find(s.devices.view_of(),.Receiver,s.source)
     if source is .Ok(device) && s.capture.start(s.test_dir(),device,.Save) {
         s.error = ""
-        s.route = st.message.clone()
-        s.engine_version = st.version.clone()
+        s.track_source(st)
     } else {
         s.error = s.t("Cannot record from the virtual microphone.","仮想マイクから録音できません。")
     }
 }
 
-fn Panel.same_source(s: Panel) -> bool {
-    s.status is .Some(st) && st.message == s.route && st.version == s.engine_version
+fn Panel.track_source(mut s: Panel, st: desktop.Status) {
+    s.route = st.message.clone()
+    s.engine_version = st.version.clone()
+    s.stream_started = st.stream_started
+}
+
+fn Panel.same_source(s: Panel, status: Option<desktop.Status>) -> bool {
+    status is .Some(st) && st.message == s.route && st.version == s.engine_version &&
+        st.stream_started == s.stream_started
+}
+
+fn Panel.route_changed(s: Panel) -> str {
+    s.t("Audio route changed. Retake the recording.","音声経路が変わりました。録り直してください。")
 }
 
 fn Panel.finish_take(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } {
     if !s.capture.active() { return }
-    if !s.same_source() {
+    // Stop and window close can arrive between two regular status polls.
+    // Check the latest report before replacing the previous recording.
+    if !s.same_source(s.status) || !s.same_source(desktop.status(s.dir)) {
         s.capture.discard()
-        s.error = s.t("Audio route changed. Retake the recording.","音声経路が変わりました。録り直してください。")
+        s.error = s.route_changed()
         return
     }
     if s.capture.finish(s.test_dir()) is .Some(take) {
@@ -70,7 +82,7 @@ fn Panel.busy(s: Panel) -> bool { s.guide.busy() || s.capture.active() || s.play
 fn Panel.tick_audio(mut s: Panel, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Storage, desktop.Audio } {
     if s.guide.active() { return s.tick_guide(now) }
     if s.capture.active() {
-        if !s.same_source() { s.finish_take(); return true }
+        if !s.same_source(s.status) { s.finish_take(); return true }
         let ready = s.capture.reader.ready()
         let time = s.capture.draft.clip.frames/4800
         if !s.capture.collect() {
@@ -100,6 +112,21 @@ fn Panel.leave_audio(mut s: Panel) needs { std.sys.Fs, Storage, desktop.Audio } 
     s.finish_take()
     s.player.stop()
     s.take.reset()
+}
+
+test "a recording belongs to one stream even when device names match" {
+    let s = Panel { dir: "" }
+    let st = desktop.Status { message: "Streaming · Mic → Cable", observed: desktop.Stamp.from_ns(10) }
+    s.track_source(st)
+    assert s.same_source(.Some(st.clone()))
+    st.stream_started = .Some(desktop.Stamp.from_ns(1))
+    assert !s.same_source(.Some(st.clone()))
+    s.track_source(st)
+    st.observed = desktop.Stamp.from_ns(20)
+    assert s.same_source(.Some(st.clone()))
+    st.stream_started = .Some(desktop.Stamp.from_ns(15))
+    assert !s.same_source(.Some(st.clone()))
+    assert !s.same_source(.None)
 }
 
 fn speech_prompt(s: Panel, mut v: ui.View<Msg>, ready: bool) {

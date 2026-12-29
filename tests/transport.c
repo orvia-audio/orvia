@@ -254,7 +254,78 @@ static void device_periods(void) {
     run_periods(4096,480,420,0,0,5,0);
     run_periods(3840,3840,576,0,0,20,0);
     run_periods(1920,1920,384,0,0,0,25);
+    // A single 40 ms delay on a 60 ms route is still inside the stall
+    // deadline. Check every millisecond of relative callback phase.
+    for (size_t phase=48; phase<=2880; phase+=48) {
+        run_periods(2880,2880,phase,0,0,40,0);
+        run_periods(2880,2880,phase,0,0,0,40);
+    }
+    run_periods(2880,2880,25*48,1,0,32,0);
 }
+
+// The worker can wake after a second capture callback. Keep the tail of
+// the fresh burst even when it arrives before the consumer expires the old one.
+static void pending_bursts(void) {
+    enum { frames=2880 };
+    Frame signal[frames], block[BLOCK];
+    for (int i=0; i<frames; ++i) signal[i]=sample(i+1);
+    for (int stale=0; stale<=1; ++stale) {
+        simulated_ms=1000;
+        Stream *in=open_stream(1,1,NULL);
+        uint64_t mic=(uint64_t)in;
+        audio_capture(in,NULL,frames,2);
+        simulated_ms+=60;
+        audio_capture(in,signal,frames,2);
+        if (stale) simulated_ms+=41;
+        else for (int i=0; i<frames; i+=BLOCK) {
+            assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
+            for (int j=0; j<BLOCK; ++j) assert(!block[j].left && !block[j].right);
+        }
+        for (int i=0; i<frames; i+=BLOCK) {
+            assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
+            assert(!memcmp(block,signal+i,sizeof(block)));
+        }
+        assert(orvia_audio_counter(mic,2)==(stale ? frames : 0));
+        assert(!orvia_audio_counter(mic,3));
+        orvia_audio_close(mic);
+    }
+    simulated_ms=0;
+}
+
+#ifdef __APPLE__
+// Both devices keep delivering 512 frames while processing pauses for
+// 50 ms. Test each relative phase in steps of eight frames.
+static void delayed_worker(void) {
+    enum { frames=512, pause_at=188*frames, resume=pause_at+50*48 };
+    Frame signal[frames], rendered[frames], block[BLOCK];
+    for (int i=0; i<frames; ++i) signal[i]=(Frame){.25f,-.25f};
+    for (size_t phase=0; phase<frames; phase+=8) {
+        simulated_ms=1000;
+        Stream *in=open_stream(1,1,NULL), *out=open_stream(0,1,NULL);
+        const uint64_t mic=(uint64_t)in, cable=(uint64_t)out;
+        for (size_t now=frames; now<=3*48000; now+=frames) {
+            simulated_ms=1000+now/48;
+            audio_capture(in,signal,frames,2);
+            if (now<pause_at || now+phase>=resume) {
+                if (now<resume && now>=pause_at) simulated_ms=1000+resume/48;
+                while (orvia_audio_counter(mic,3)>=BLOCK) {
+                    assert(orvia_audio_pull(mic,block,2*BLOCK,1)==BLOCK);
+                    assert(orvia_audio_forward(mic,cable,block,2*BLOCK)==BLOCK);
+                }
+            }
+            simulated_ms=1000+(now+phase)/48;
+            audio_playback(out,rendered,frames,2);
+            if (atomic_load(&out->started)) assert(!memcmp(signal,rendered,sizeof(signal)));
+            else assert(now+phase+frames<=4800);
+        }
+        assert(!orvia_audio_counter(cable,1) && !orvia_audio_counter(cable,2));
+        assert(!orvia_audio_counter(mic,2));
+        orvia_audio_close(mic);
+        orvia_audio_close(cable);
+    }
+    simulated_ms=0;
+}
+#endif
 
 static void resume_large_period(void) {
     enum { frames=1920 };
@@ -427,6 +498,10 @@ int main(void) {
     capture_deadline();
     live_route();
     device_periods();
+    pending_bursts();
+#ifdef __APPLE__
+    delayed_worker();
+#endif
     resume_large_period();
     interpolation_limit();
     stalled_large_period(0);

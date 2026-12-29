@@ -17,6 +17,18 @@ def wait_for(predicate, message):
     raise RuntimeError(message)
 
 
+def engine_released(state):
+    # On macOS the engine writes its stop record before closing the menu
+    # bar item. Until it releases the lock a new engine exits as a duplicate.
+    import fcntl
+    with (state / "engine.lock").open("r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
 def check_controls(engine, state, env):
     settings = state / "settings.json"
     log = state / "engine-log.json"
@@ -152,6 +164,8 @@ def test(binary, home):
     log = state / "engine-log.txt"
     wait_for(lambda: log.exists() and log.read_text(encoding="utf-8").rstrip().endswith("Engine stopped"),
              "Missing engine stop record")
+    if sys.platform == "darwin":
+        wait_for(lambda: engine_released(state), "Engine still owns the lock after shutdown")
     print("Launch, duplicate activation, settings preservation and shutdown passed")
     check_controls(binary.with_name("orvia-engine" + binary.suffix), state, env)
 

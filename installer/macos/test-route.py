@@ -56,28 +56,47 @@ def loops(work):
             print("Removed temporary BlackHole drivers")
 
 
+class MeasurementFailed(RuntimeError):
+    """The probe has finished its take and is waiting for the engine to exit."""
+
+
 def read_probe(probe, observe=None):
-    deadline = time.monotonic() + (55 if observe else 20)
+    deadline = time.monotonic() + 55
     while time.monotonic() < deadline:
         if observe:
             observe()
         if select.select([probe.stdout], [], [], .5)[0]:
             line = probe.stdout.readline()
             if line:
+                if line.startswith("failed "):
+                    raise MeasurementFailed(f"Tone measurement failed with status {line.split()[1]}")
                 return line.strip()
             raise RuntimeError(f"Tone measurement failed with status {probe.wait(timeout=5)}")
     raise TimeoutError("Tone measurement timed out")
 
 
 def test(engine, work, tone):
-    # Keep the client that configured the loops alive while the engine runs.
+    """Return False only for two interrupted controls before the engine starts."""
+    # Keep the same native clients alive across the control and both gains.
     with subprocess.Popen([tone, "--session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
-            if read_probe(probe) != "ready":
+            response = read_probe(probe)
+            if response == "unstable control" and probe.wait(timeout=5) == 7:
+                return False
+            if response != "ready":
                 raise RuntimeError("Unexpected response from the tone generator")
-            check_gain(engine, work, probe)
+            try:
+                check_gain(engine, work, probe)
+            except MeasurementFailed:
+                # check_gain stopped the engine in its finally block. Keep
+                # both probe clients alive for a direct control on failure.
+                print(0, file=probe.stdin, flush=True)
+                probe.wait(timeout=20)
+                raise
+            print(0, file=probe.stdin, flush=True)
             if probe.wait(timeout=5) != 0:
                 raise RuntimeError(f"Tone generator exited with status {probe.returncode}")
+            return True
         finally:
             if probe.poll() is None:
                 probe.kill()
@@ -92,7 +111,7 @@ def check_gain(engine, work, probe):
     lease = state / "observe-summary"
     status = state / "status.json"
     lease.touch()
-    process = subprocess.Popen([engine], env=dict(os.environ, HOME=str(work)))
+    process = subprocess.Popen([engine], env=dict(os.environ, HOME=str(work), ORVIA_AUDIO_TRACE="1"))
     try:
         for _ in range(80):
             lease.touch()
@@ -150,15 +169,29 @@ def interrupted(*_):
     raise KeyboardInterrupt
 
 
+def require_fresh_host():
+    # Called only after driver cleanup. The replacement job has no further
+    # handoff and must complete both gains on the same packaged build.
+    if os.getenv("ORVIA_ALLOW_FRESH_HOST") != "1":
+        raise RuntimeError("Two direct controls were interrupted before engine startup")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        print("fresh_host=true", file=output)
+    print("::warning::Two direct controls were interrupted. A fresh Mac must measure this package.")
+
+
 if __name__ == "__main__":
     if sys.platform != "darwin" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("The driver test requires an ephemeral macOS runner")
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        # Artifacts lose their executable bits. Use the same universal
+        # binaries on each host without invoking the compiler on a fresh VM.
+        for name in ("test-tone", "tone"):
+            run("install", "-m", "755", Path("target/mac-probes") / name, work / name)
+        # The negative cases deliberately produce warnings for bad signals.
+        run(work / "test-tone", stderr=subprocess.PIPE)
         tone = work / "tone"
-        run("clang", "-O2", "-std=c23", "installer/macos/tone.c", "platform/audio.c", "platform/endpoints.c",
-            "-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "CoreFoundation", "-o", tone)
         with loops(work):
             for _ in range(40):
                 if subprocess.run([tone, "--check"], timeout=10).returncode == 0:
@@ -166,4 +199,6 @@ if __name__ == "__main__":
                 time.sleep(.5)
             else:
                 raise RuntimeError("Both virtual loops must be available")
-            test(Path(sys.argv[1]).resolve(strict=True), work, tone)
+            measured = test(Path(sys.argv[1]).resolve(strict=True), work, tone)
+        if not measured:
+            require_fresh_host()

@@ -1,6 +1,6 @@
 namespace engine
 fn run() -> u8 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, desktop.Audio, mix.Kernels, desktop.Shell, Tray
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, desktop.Audio, mix.Kernels, desktop.Shell, Tray
 } fails { std.sys.IoError } {
     let dir = desktop.data_dir()
     if dir == "" { return 1 }
@@ -26,7 +26,7 @@ fn run() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, desktop.Audio, mix.Kernels, desktop.Shell, Tray } {
+    provide { std.sys.Host, std.sys.Threads.Live, desktop.Audio, mix.Kernels, desktop.Shell, Tray } {
         try { run()? } catch { std.sys.IoError { .. } => 1 }
     }
 }

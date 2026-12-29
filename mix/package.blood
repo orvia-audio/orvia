@@ -3,7 +3,7 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: ["orvia_phases", "orvia_weights", "orvia_project", "orvia_project8", "orvia_decimate",
-                  "orvia_gates", "orvia_activate"]
+                  "orvia_gates", "orvia_activate", "orvia_first"]
         common: Link { c_sources: ["kernels.c"], c_flags: ["-std=c23"] }
     }
 }

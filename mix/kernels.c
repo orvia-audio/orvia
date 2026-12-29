@@ -171,6 +171,41 @@ static WIDE void activate_coefficients(float *x) {
     for (int i = 0; i < 960; i += 8) _mm256_storeu_ps(x+i,activate(_mm256_loadu_ps(x+i)));
 }
 
+// For a 3x3 feature patch, reuse each set of 32 weights across adjacent
+// bins. Keep separate multiply and add to match the feature history exactly.
+static WIDE inline __attribute__((always_inline))
+void first_channels(const float *history, const float *taps, const float *bias, float *out, size_t width) {
+#pragma clang fp contract(off)
+    const size_t pitch = width + 2;
+    const int split = width == 96;
+    for (size_t ch = 0; ch < 64; ch += 32) {
+        for (size_t f = 0; f < width; f += 2) {
+            __m256 a[4], b[4];
+            for (int j = 0; j < 4; ++j)
+                a[j] = b[j] = split ? _mm256_setzero_ps() : _mm256_loadu_ps(bias+ch+8*j);
+            for (size_t i = 0; i < 9; ++i) {
+                size_t k = (split ? 2*(i/3)+ch/32 : i/3)*pitch + i%3 + f;
+                __m256 x = _mm256_set1_ps(history[k]), y = _mm256_set1_ps(history[k+1]);
+                for (int j = 0; j < 4; ++j) {
+                    __m256 w = _mm256_loadu_ps(taps+64*i+ch+8*j);
+                    a[j] = _mm256_add_ps(a[j],_mm256_mul_ps(x,w));
+                    b[j] = _mm256_add_ps(b[j],_mm256_mul_ps(y,w));
+                }
+            }
+            for (int j = 0; j < 4; ++j) {
+                float *dst = out+f*64+ch+8*j;
+                _mm256_storeu_ps(dst, split ? a[j] : _mm256_max_ps(a[j],_mm256_setzero_ps()));
+                _mm256_storeu_ps(dst+64, split ? b[j] : _mm256_max_ps(b[j],_mm256_setzero_ps()));
+            }
+        }
+    }
+}
+
+static WIDE void first(const float *history, const float *taps, const float *bias, float *out, size_t width) {
+    if (width==96) first_channels(history,taps,bias,out,96);
+    else first_channels(history,taps,bias,out,32);
+}
+
 static WIDE inline __m256 weights(const unsigned char *ptr, int half) {
     return half ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)ptr))
                 : _mm256_loadu_ps((const float*)ptr);
@@ -181,16 +216,17 @@ static WIDE inline __m256 weights(const unsigned char *ptr, int half) {
 // across four tiles so a pending FMA doesn't serialize the whole row.
 static WIDE inline __attribute__((always_inline))
 void project_tiles(const float *x, float *y, const unsigned char *matrix,
-                   const float *bias, int k, int half, int relu, size_t stride,
-                   int rows, int tiles) {
-    const int width = half ? 16 : 32;
+                   const float *bias, size_t k, int half, int relu, size_t stride,
+                   int rows, int tiles, int grouped) {
+    const size_t width = half ? 16 : 32;
+    const size_t pitch = grouped ? stride : 16;
     __m256 lo[4] = {0}, hi[4] = {0};
-    for (int i = 0; i < k; ++i) {
+    for (size_t i = 0; i < k; ++i) {
         for (int t = 0; t < tiles; ++t) {
             const unsigned char *p = matrix + (t*k+i)*2*width;
             __m256 a = weights(p, half), b = weights(p+width, half);
             for (int r = 0; r < rows; ++r) {
-                __m256 value = _mm256_set1_ps(x[r*k+i]);
+                __m256 value = _mm256_set1_ps(x[(grouped ? t : r)*k+i]);
                 int lane = t*rows+r;
                 lo[lane] = _mm256_fmadd_ps(value, a, lo[lane]);
                 hi[lane] = _mm256_fmadd_ps(value, b, hi[lane]);
@@ -209,8 +245,8 @@ void project_tiles(const float *x, float *y, const unsigned char *matrix,
                 a = _mm256_max_ps(a, _mm256_setzero_ps());
                 b = _mm256_max_ps(b, _mm256_setzero_ps());
             }
-            _mm256_storeu_ps(y+r*stride+t*16, a);
-            _mm256_storeu_ps(y+r*stride+t*16+8, b);
+            _mm256_storeu_ps(y+r*stride+t*pitch, a);
+            _mm256_storeu_ps(y+r*stride+t*pitch+8, b);
         }
     }
 }
@@ -219,6 +255,15 @@ static WIDE void wide(const Matrix *m, const float *input, float *output, size_t
                       size_t stride, int relu) {
     const size_t k = m->inputs, n = m->outputs;
     const size_t bytes = m->half ? 2 : 4;
+    // Four independent 16-column groups provide eight FMA chains. With
+    // one group at a time both accumulators stall on the previous input.
+    if (n == 16 && m->groups%4 == 0 && !m->bias) {
+        for (size_t g = 0; g < m->groups; g += 4) {
+            const unsigned char *w = model + m->offset + g*16*k*bytes;
+            project_tiles(input+g*k,output+g*stride,w,NULL,k,m->half,relu,stride,1,4,1);
+        }
+        return;
+    }
     for (size_t g = 0; g < m->groups; ++g) {
         for (size_t col = 0; col < n; ) {
             const float *x = input + g*k;
@@ -226,17 +271,17 @@ static WIDE void wide(const Matrix *m, const float *input, float *output, size_t
             const unsigned char *w = model + m->offset + (g*n+col)*k*bytes;
             const float *bias = m->bias ? (const float *)(model+m->bias)+col : NULL;
             if (rows == 1 && col+64 <= n) {
-                project_tiles(x,y,w,bias,k,m->half,relu,stride,1,4);
+                project_tiles(x,y,w,bias,k,m->half,relu,stride,1,4,0);
                 col += 64;
             } else if (rows <= 2 && col+32 <= n) {
-                if (rows == 2) project_tiles(x,y,w,bias,k,m->half,relu,stride,2,2);
-                else project_tiles(x,y,w,bias,k,m->half,relu,stride,1,2);
+                if (rows == 2) project_tiles(x,y,w,bias,k,m->half,relu,stride,2,2,0);
+                else project_tiles(x,y,w,bias,k,m->half,relu,stride,1,2,0);
                 col += 32;
             } else {
-                if (rows == 1) project_tiles(x,y,w,bias,k,m->half,relu,stride,1,1);
-                else if (rows == 2) project_tiles(x,y,w,bias,k,m->half,relu,stride,2,1);
+                if (rows == 1) project_tiles(x,y,w,bias,k,m->half,relu,stride,1,1,0);
+                else if (rows == 2) project_tiles(x,y,w,bias,k,m->half,relu,stride,2,1,0);
                 else for (size_t i = 0; i < rows; i += 4) {
-                    project_tiles(x+i*k,y+i*stride,w,bias,k,m->half,relu,stride,4,1);
+                    project_tiles(x+i*k,y+i*stride,w,bias,k,m->half,relu,stride,4,1,0);
                 }
                 col += 16;
             }
@@ -268,6 +313,20 @@ void orvia_project8(uint64_t offset, uint64_t stride, uint64_t bias, const float
     }
 #endif
     accumulate(data+offset,stride,x,k,y,n);
+}
+
+uint32_t orvia_first(const float *history, size_t nh, const float *taps, size_t nt,
+                     const float *bias, size_t nb, float *out, size_t n) {
+    if (!((nh == 102 && n == 2048) || (nh == 588 && n == 6144)) || nt != 576 || nb != 64) abort();
+#if defined(__x86_64__) || defined(_M_X64)
+    if (supports_wide()) {
+        first(history,taps,bias,out,n/64);
+        return 1;
+    }
+#else
+    (void)history; (void)taps; (void)bias; (void)out;
+#endif
+    return 0;
 }
 
 uint32_t orvia_gates(const float *a, size_t na, const float *b, size_t nb, float *h, size_t nh) {

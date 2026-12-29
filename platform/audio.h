@@ -31,7 +31,7 @@ struct Stream {
     atomic_uint_fast64_t last;
     atomic_bool failed, started;
     int input, live, playing;
-    bool partial_block;
+    bool processed;
     size_t initial_frames;
     double phase;
     void *wake;

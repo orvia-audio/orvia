@@ -40,7 +40,8 @@ fn dot_product(x: [f32], w: [f32]) -> f32 {
 
 // 3 frames by 3 frequency bins. The real and imaginary inputs have
 // independent kernels and occupy the first and last 32 channels.
-fn first_layer(history: [f32], width: u64, taps: [f32], bias: [f32], mut out: [f32]) {
+fn first_layer(history: [f32], width: u64, taps: [f32], bias: [f32], mut out: [f32]) needs { Kernels } {
+    if Kernels.first(history, taps, bias, mut out) != 0 { return }
     let split = width == 96
     let pitch = width + 2
     let zero = std.simd.f32x8.splat(0.0)

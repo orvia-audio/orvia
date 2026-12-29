@@ -97,15 +97,14 @@ fn Supervisor.wait(mut s: Supervisor, observed: bool) -> bool needs { std.sys.Fs
     true
 }
 
-fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings, bus: std.sync.Mutex<Exchange>) -> bool
-        needs { std.sys.Clock, std.sys.Fs, desktop.Audio, Tray, desktop.Shell } {
+fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings, bus: std.sync.Shared<std.sync.Mutex<Exchange>>) -> bool
+        needs { std.sys.Clock, std.sys.Fs, desktop.Audio, Tray, desktop.Shell } fails { desktop.Unavailable } {
     let monitor = Monitor {}
+    defer monitor.devices.close()
     let observation = Observation {}
     let next_default = std.perf.now_ns()+2000000000
     let running = true
-    let name = "${route.input.name} → ${route.output.name}"
-    s.message = "Streaming · $name"
-    s.log.record(.Streaming(name))
+    let streaming = false
     loop {
         let .Some(data) = s.settings() else { break }
         if !data.same_route(initial) { break }
@@ -116,9 +115,18 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
             changed = default_changed(route.input)
         }
         if changed || !route.devices.healthy() {
+            // A backend can report a disconnect before the first poll.
+            // Only reconnect immediately if we already ran the menu loop.
+            if !streaming { fail desktop.Unavailable { message: "Reconnecting microphone" } }
             s.log.record(.Reconnecting)
             s.message = "Reconnecting microphone"
             break
+        }
+        if !streaming {
+            let name = "${route.input.name} → ${route.output.name}"
+            s.message = "Streaming · $name"
+            s.log.record(.Streaming(name))
+            streaming = true
         }
         let time = desktop.wall_ns()
         let view = interests(s.dir,time,true)
@@ -129,7 +137,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
             ack = .Some(a.started)
         }
         let request = Request { controls: data.controls(), meters: view.waveform, spectrum: view.spectrum }
-        let snap = bus.with { mut e => e.snapshot(request) }
+        let snap = bus.with_mutex { mut e => e.snapshot(request) }
         monitor.update(data,route.output,now)
         observation.update(snap,view.spectrum,std.perf.now_ns())
         let report = desktop.Status {
@@ -147,29 +155,59 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
         s.publish(view.any(),move report)
         if !s.wait(view.any()) { running = false; break }
     }
-    monitor.devices.close()
     running
 }
 
-fn Supervisor.serve(mut s: Supervisor, route: Route, settings: desktop.Settings) -> bool
-        needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, desktop.Audio, Tray, desktop.Shell, mix.Kernels } {
-    let bus = std.sync.Mutex.new(Exchange { request: Request { controls: settings.controls() } })
-    let input = route.devices.input
-    let output = route.devices.output
-    let running = true
-    scope {
-        let worker = fork { process(input,output,bus) }
-        running = s.stream(route,settings,bus)
-        bus.with { mut e => e.request.stop = true }
-        std.tasks.Task.join_ok(move worker)
+fn start_worker(devices: Pair, bus: std.sync.Shared<std.sync.Mutex<Exchange>>) -> std.sys.Thread<()>
+        needs { std.sys.Threads, desktop.Audio, mix.Kernels } fails { desktop.Unavailable } {
+    // A Mach time constraint can permanently opt a thread out of pthread
+    // QoS. Use a dedicated thread and join it before closing either device.
+    let args = (devices,bus.share())
+    let options = std.sys.Thread.Options { name: .Some("Orvia audio"), stack_bytes: .Some(8*1024*1024) }
+    match std.sys.Thread.spawn(move args,options,process) {
+        .Ok(worker) => move worker
+        .Err(problem) => {
+            let (_,other) = move problem.arg
+            std.sync.Shared.release_mutex(move other)
+            fail desktop.Unavailable { message: "Cannot start audio processing" }
+        }
     }
-    let _ = std.sync.Mutex.into_inner(move bus)
-    route.devices.close()
-    running
+}
+
+fn Supervisor.serve(mut s: Supervisor, settings: desktop.Settings) -> bool
+        needs { std.sys.Clock, std.sys.Fs, std.sys.Threads, desktop.Audio, Tray, desktop.Shell, mix.Kernels }
+        fails { desktop.Unavailable } {
+    // Opening the devices and starting their worker share the same retry
+    // delay and must both return to the menu loop on failure.
+    let route = connect(settings)?
+    defer route.devices.close()
+    let bus = std.sync.Shared.new_mutex(Exchange { request: Request { controls: settings.controls() } })
+    defer std.sync.Shared.release_mutex(move bus)
+    let worker = start_worker(route.devices,bus)?
+    defer {
+        bus.with_mutex { mut e => e.request.stop = true }
+        std.sys.Thread.join(move worker)
+    }
+    s.stream(route,settings,bus)?
+}
+
+test "worker creation failure is a recoverable route error" {
+    provide { std.sys.Threads.Denied, desktop.Audio, mix.Kernels } {
+        let bus = std.sync.Shared.new_mutex(Exchange { request: Request { controls: mix.Controls {} } })
+        defer std.sync.Shared.release_mutex(move bus)
+        match try start_worker(Pair {},bus) {
+            .Err(problem) => { assert problem.message == "Cannot start audio processing" }
+            .Ok(worker) => {
+                bus.with_mutex { mut e => e.request.stop = true }
+                std.sys.Thread.join(move worker)
+                assert false
+            }
+        }
+    }
 }
 
 fn supervise(dir: str, stop_path: str) needs {
-    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, desktop.Audio, Tray, desktop.Shell, mix.Kernels
+    std.sys.Fs, std.sys.Clock, std.sys.Threads, desktop.Audio, Tray, desktop.Shell, mix.Kernels
 } {
     let s = Supervisor { dir: dir.clone(), stop_path: stop_path.clone(), log: Log.open(dir), system_ja: desktop.Shell.japanese() != 0 }
     defer Tray.close()
@@ -185,9 +223,9 @@ fn supervise(dir: str, stop_path: str) needs {
                 s.report(desktop.CHOOSE_OUTPUT)
             } else if std.perf.now_ns() >= retry {
                 retry = std.perf.now_ns()+1000000000
-                match try connect(settings) {
-                    .Ok(route) => {
-                        if !s.serve(route,settings) { break }
+                match try s.serve(settings) {
+                    .Ok(running) => {
+                        if !running { break }
                         previous = .None
                         continue
                     }

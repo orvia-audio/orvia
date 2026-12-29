@@ -49,5 +49,17 @@ int main(void) {
     assert(has_gap(&t));
     assert(analyze("Left",t.left,.25) > .249);
     assert(analyze("Right",t.right,.25) == 0);
+    Trace clean = {0};
+    assert(classify(&clean,&clean,100,1) == pass);
+    assert(classify(&clean,&clean,50,0) == bad_signal);
+    assert(classify(&clean,&t,100,0) == bad_signal);
+    assert(classify(&clean,&t,50,1) == bad_signal);
+    assert(classify(&clean,&t,0,0) == interrupted_capture);
+    assert(classify(&t,&clean,50,0) == interrupted_capture);
+    t.jumps = 1;
+    assert(classify(&clean,&t,100,0) == interrupted_capture);
+    t = (Trace){.jumps=1};
+    assert(classify(&clean,&t,50,1) == interrupted_capture);
+    assert(classify(&t,&clean,100,1) == interrupted_capture);
     puts("Core Audio probe checks passed");
 }

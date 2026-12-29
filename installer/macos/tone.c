@@ -218,6 +218,16 @@ static void report(const char *name, const Trace *t) {
 
 enum { pass, incomplete, interrupted_capture, bad_signal };
 
+// A recording clock jump can invalidate a take. An isolated receiver
+// gap on a continuous clock during playback must never trigger a retry.
+static int classify(const Trace *before, const Trace *after, int gain, int in_range) {
+    if (has_gap(before)) return interrupted_capture;
+    if (has_gap(after)) return !gain || after->jumps ? interrupted_capture : bad_signal;
+    if (!in_range) return bad_signal;
+    if (before->jumps || after->jumps) return interrupted_capture;
+    return pass;
+}
+
 static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     if (!check_periods(verify)) return incomplete;
     Trace *before = &source_loop->trace, *after = &receiver_loop->trace;
@@ -250,29 +260,32 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     double expected = gain ? gain / 400.0 : .25;
     double out_left = analyze("Receiver L", after->left, expected);
     double out_right = analyze("Receiver R", after->right, expected);
-    // During the direct control both loops are independent of the engine.
-    // During a gain test receiver silence alone is a hard failure.
-    if (has_gap(before) || ((!gain || after->jumps) && has_gap(after))) return interrupted_capture;
-    if (!in_left || !in_right || !out_left || !out_right) return bad_signal;
-    if (before->jumps || after->jumps) return interrupted_capture;
-    if (gain) {
+    int result = classify(before, after, gain, in_left && in_right && out_left && out_right);
+    if (gain && result == pass) {
         printf("%.7f\n", (out_left + out_right) / 2);
         fflush(stdout);
     }
-    return pass;
+    return result;
 }
 
 enum { unstable_control = 7 };
 
 static int session(Loop *a, Loop *b) {
     if (!start(a) || !start(b)) return 4;
-    for (int attempt = 1; attempt <= 2; ++attempt) {
+    int needed = 1;
+    for (int attempt = 1; needed; ++attempt) {
         fprintf(stderr, "Control: direct Core Audio on both devices, engine not running, take %d\n", attempt);
         int control = measure(a, b, 0);
-        if (control == pass) break;
+        if (control == pass) {
+            --needed;
+            continue;
+        }
         if (control != interrupted_capture) return control;
         fprintf(stderr, "::warning::Direct control interrupted without Orvia\n");
-        if (attempt == 2) return unstable_control;
+        if (attempt > 1) return unstable_control;
+        // After an interruption require sustained recovery over the
+        // duration of both gain measurements before starting the app.
+        needed = 2;
     }
     atomic_store(&b->generate, false);
     puts("ready");
@@ -313,6 +326,14 @@ int main(int argc, char **argv) {
     }
     int command;
     if (scanf("%d", &command) != 1 || command != 0) result = 5;
+    else if (!atomic_load(&b.generate) && (result == interrupted_capture || result == bad_signal)) {
+        // The controller has waited for the engine to exit. Use the same
+        // clients to bracket the failure without changing its verdict.
+        atomic_store(&b.generate, true);
+        fprintf(stderr, "Control: direct Core Audio after engine exit, original failure %d\n", result);
+        int control = measure(&a, &b, 0);
+        fprintf(stderr, "Post-failure control: %s (status %d)\n", control == pass ? "clean" : "failed", control);
+    }
     stop(&b);
     stop(&a);
     return result;

@@ -56,8 +56,12 @@ def loops(work):
             print("Removed temporary BlackHole drivers")
 
 
+class MeasurementFailed(RuntimeError):
+    """The probe has finished its take and is waiting for the engine to exit."""
+
+
 def read_probe(probe, observe=None):
-    deadline = time.monotonic() + (55 if observe else 40)
+    deadline = time.monotonic() + 55
     while time.monotonic() < deadline:
         if observe:
             observe()
@@ -65,7 +69,7 @@ def read_probe(probe, observe=None):
             line = probe.stdout.readline()
             if line:
                 if line.startswith("failed "):
-                    raise RuntimeError(f"Tone measurement failed with status {line.split()[1]}")
+                    raise MeasurementFailed(f"Tone measurement failed with status {line.split()[1]}")
                 return line.strip()
             raise RuntimeError(f"Tone measurement failed with status {probe.wait(timeout=5)}")
     raise TimeoutError("Tone measurement timed out")
@@ -81,7 +85,14 @@ def test(engine, work, tone):
                 return False
             if response != "ready":
                 raise RuntimeError("Unexpected response from the tone generator")
-            check_gain(engine, work, probe)
+            try:
+                check_gain(engine, work, probe)
+            except MeasurementFailed:
+                # check_gain stopped the engine in its finally block. Keep
+                # both probe clients alive for a direct control on failure.
+                print(0, file=probe.stdin, flush=True)
+                probe.wait(timeout=20)
+                raise
             print(0, file=probe.stdin, flush=True)
             if probe.wait(timeout=5) != 0:
                 raise RuntimeError(f"Tone generator exited with status {probe.returncode}")
@@ -162,10 +173,10 @@ def require_fresh_host():
     # Called only after driver cleanup. The replacement job has no further
     # handoff and must complete both gains on the same packaged build.
     if os.getenv("ORVIA_ALLOW_FRESH_HOST") != "1":
-        raise RuntimeError("Both direct controls were interrupted before engine startup")
+        raise RuntimeError("Two direct controls were interrupted before engine startup")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print("fresh_host=true", file=output)
-    print("::warning::Both direct controls were interrupted. A fresh Mac must measure this package.")
+    print("::warning::Two direct controls were interrupted. A fresh Mac must measure this package.")
 
 
 if __name__ == "__main__":

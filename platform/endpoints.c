@@ -20,6 +20,7 @@
 #endif
 
 #ifndef _WIN32
+#include <pthread/qos.h>
 void *audio_begin_activity(void);
 void audio_end_activity(void *token);
 
@@ -35,9 +36,41 @@ typedef struct {
 typedef struct {
     ma_device device;
     void *activity;
+    pthread_override_t priority;
     Timing timing;
-    bool trace;
+    atomic_bool recording;
+    uint64_t missing, dropped;
+    bool trace, measured;
 } AppleDevice;
+
+static void trace_worker(Stream *s, bool running) {
+    AppleDevice *apple=s->backend;
+    if (!apple->trace) return;
+    // The devices shut down sequentially after the worker has returned.
+    // Exclude the resulting playback starvation from the trace.
+    atomic_store(&apple->recording,running);
+    if (!running) {
+        apple->measured=true;
+        apple->missing=atomic_load(&s->missing);
+        apple->dropped=atomic_load(&s->dropped);
+    }
+}
+
+// A live route depends on this pooled thread for every 10 ms block. The
+// thread must regain its original priority before returning to the pool.
+void orvia_audio_worker(uint64_t input, uint64_t output, uint32_t running) {
+    AppleDevice *apple=((Stream*)input)->backend;
+    if (running) {
+        apple->activity=audio_begin_activity();
+        apple->priority=pthread_override_qos_class_start_np(pthread_self(),QOS_CLASS_USER_INTERACTIVE,0);
+    }
+    trace_worker((Stream*)input,running!=0);
+    trace_worker((Stream*)output,running!=0);
+    if (!running) {
+        if (apple->priority) pthread_override_qos_class_end_np(apple->priority);
+        if (apple->activity) audio_end_activity(apple->activity);
+    }
+}
 
 static void observe_callback(Timing *t, const Stream *s, const float *samples,
                              uint32_t count, uint32_t channels) {
@@ -101,7 +134,7 @@ static void callback(ma_device *device, void *out, const void *in, ma_uint32 fra
     else audio_playback(s,out,frames,device->playback.channels);
 #ifndef _WIN32
     AppleDevice *apple=(AppleDevice*)device;
-    if (apple->trace) observe_callback(&apple->timing,s,s->input ? in : out,frames,
+    if (apple->trace && atomic_load(&apple->recording)) observe_callback(&apple->timing,s,s->input ? in : out,frames,
         s->input ? device->capture.channels : device->playback.channels);
 #endif
 }
@@ -151,26 +184,21 @@ int audio_start(Stream *s, const char *name) {
 #endif
     if (ma_device_init(NULL,&config,device)!=MA_SUCCESS) { free(device); return 0; }
     s->backend=device;
-    if (ma_device_start(device)!=MA_SUCCESS) return 0;
-#ifndef _WIN32
-    if (s->input && s->live && !s->monitor) apple->activity=audio_begin_activity();
-#endif
-    return 1;
+    return ma_device_start(device)==MA_SUCCESS;
 }
 
 void audio_stop(Stream *s) {
     ma_device_uninit(s->backend);
 #ifndef _WIN32
     AppleDevice *apple=s->backend;
-    if (apple->activity) audio_end_activity(apple->activity);
-    if (apple->trace) {
+    if (apple->measured) {
         const Timing *t=&apple->timing;
         fprintf(stderr, "Engine %s: %llu frames, callbacks %u..%u, longest interval %llu ms at %llu, "
                 "worker progress interval %llu ms at %llu, longest near-silence after start %.2f ms at %llu, "
                 "missing %llu, dropped %llu\n",
                 s->input ? "capture" : "playback", t->frames, t->smallest, t->largest, t->interval,
                 t->late_at, t->stall, t->stall_at, t->longest/48.0, t->quiet_at,
-                (unsigned long long)atomic_load(&s->missing), (unsigned long long)atomic_load(&s->dropped));
+                apple->missing, apple->dropped);
     }
 #endif
     free(s->backend);

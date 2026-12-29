@@ -101,6 +101,8 @@ fn Exchange.snapshot(mut e: Exchange, next: Request) -> Snapshot {
 }
 
 fn process(input: u64, output: u64, shared: std.sync.Mutex<Exchange>) needs { desktop.Audio, mix.Kernels } {
+    desktop.Audio.worker(input,output,1)
+    defer desktop.Audio.worker(input,output,0)
     let current = shared.with { mut e => e.request.controls }
     let processor = mix.Processor.new(current)
     let block = [0.0f32; 960]

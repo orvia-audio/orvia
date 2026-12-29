@@ -72,7 +72,7 @@ def read_probe(probe, observe=None):
 
 
 def test(engine, work, tone):
-    # Keep the client that configured the loops alive while the engine runs.
+    # Keep the same native clients alive across the control and both gains.
     with subprocess.Popen([tone, "--session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
             if read_probe(probe) != "ready":

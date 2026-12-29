@@ -23,23 +23,11 @@ static uint64_t ticks(void) {
 
 static const char source[] = "BlackHole16ch_UID", receiver[] = "BlackHole2ch_UID";
 
-// The hosted probe can be descheduled for longer than a 40 ms period.
-// Six 10 ms blocks leave 40 ms before the engine's 100 ms stall cutoff.
-// The app leaves device periods alone and other clients may differ.
-static UInt32 probe_period(AudioObjectID id) {
-    const AudioObjectPropertyAddress range = {
-        kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
-    };
-    AudioValueRange sizes = {0};
-    UInt32 size = sizeof(sizes);
-    if (AudioObjectGetPropertyData(id, &range, 0, NULL, &size, &sizes) != noErr || size != sizeof(sizes)) return 0;
-    if (sizes.mMinimum <= 2880 && sizes.mMaximum >= 2880) return 2880;
-    if (sizes.mMinimum <= 1920 && sizes.mMaximum >= 1920) return 1920;
-    fprintf(stderr, "Unsupported loop period range %.0f to %.0f frames\n", sizes.mMinimum, sizes.mMaximum);
-    return 0;
-}
-
-enum Phase { verify, configure, discover };
+// Core Audio reports a client-specific buffer size on the hosted Macs.
+// Observe the device defaults here and compare with the actual engine
+// callback sizes. Never force a larger period just for the probe.
+static UInt32 periods[2];
+enum Phase { verify, remember, discover };
 
 static int check_periods(enum Phase phase) {
     const char *devices[] = {source, receiver};
@@ -67,21 +55,12 @@ static int check_periods(enum Phase phase) {
         size = sizeof(hz);
         if (ids[i] != id || AudioObjectGetPropertyData(id, &freq, 0, NULL, &size, &hz) != noErr || hz != rate)
             return 0;
-        const UInt32 requested = probe_period(id);
-        if (!requested) return 0;
-        if (phase == configure && AudioObjectSetPropertyData(id, &period, 0, NULL, sizeof(requested), &requested) != noErr) {
-            fprintf(stderr, "Could not configure the test period on %s\n", devices[i]);
-            return 0;
-        }
         UInt32 frames = 0;
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            size = sizeof(frames);
-            if (AudioObjectGetPropertyData(id, &period, 0, NULL, &size, &frames) != noErr) return 0;
-            if (frames == requested || phase != configure) break;
-            usleep(20000);
-        }
+        size = sizeof(frames);
+        if (AudioObjectGetPropertyData(id, &period, 0, NULL, &size, &frames) != noErr || !frames) return 0;
         fprintf(stderr, "%s period: %u frames\n", devices[i], (unsigned)frames);
-        if (phase != discover && frames != requested) return 0;
+        if (phase == remember) periods[i] = frames;
+        if (phase == verify && frames != periods[i]) return 0;
     }
     return 1;
 }
@@ -300,7 +279,7 @@ static int session(Loop *a, Loop *b) {
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check") == 0) return check_periods(discover) ? 0 : 1;
     if (argc != 2 || strcmp(argv[1], "--session")) return 5;
-    if (!check_periods(configure)) return 6;
+    if (!check_periods(remember)) return 6;
     for (int i = 0; i < cycle; ++i) tone[i] = .25 * sin(i * 440 * (2 * M_PI / rate));
     Loop a = {.device = ids[0], .channels = 16}, b = {.device = ids[1], .channels = 2};
     int result = session(&a, &b);

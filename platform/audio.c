@@ -18,6 +18,15 @@ enum {
 };
 _Static_assert(sizeof(Frame) == 8 && ATOMIC_LLONG_LOCK_FREE == 2, "real-time queue requires lock-free counters");
 
+#ifndef __APPLE__
+// The macOS backend scopes its scheduling policy to the processing task.
+void orvia_audio_worker(uint64_t input, uint64_t output, uint32_t running) {
+    (void)input;
+    (void)output;
+    (void)running;
+}
+#endif
+
 uint64_t audio_ticks(void) {
 #ifdef ORVIA_TEST_TIME
     if (ORVIA_TEST_TIME) return ORVIA_TEST_TIME;

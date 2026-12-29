@@ -3,7 +3,7 @@
 
 // The Core Audio callbacks run independently of the processing worker.
 // Tell macOS about the worker's deadline while a live route is open. Keep
-// normal idle sleep and balance every activity when its input closes.
+// normal idle sleep and balance every activity when its worker finishes.
 void *audio_begin_activity(void) {
     @autoreleasepool {
         id token = [NSProcessInfo.processInfo

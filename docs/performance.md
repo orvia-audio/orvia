@@ -270,6 +270,8 @@ After adjusting the short-period queue, the packaged [Intel](https://github.com/
 
 Worker progress is sampled by device callbacks. The observed intervals include time waiting to be scheduled and do not measure CPU time spent processing a block. The traces cannot distinguish a specific driver failure from Core Audio or VM scheduling. We kept [independent checks](testing.md#isolating-audio-interruptions) on both Mac architectures. All four windows in both channels must now pass. The earlier rule accepted a [24.52 ms interruption](https://github.com/orvia-audio/orvia/actions/runs/52454099706/job/162269886122) confined to one window.
 
+The same revision ran on two more Intel hosts. The [PR run](https://github.com/orvia-audio/orvia/actions/runs/52460589286/job/162294254964) passed both gains with zero missing and dropped frames, even with 65 ms between observed writes. The [branch run](https://github.com/orvia-audio/orvia/actions/runs/52460528790/job/162290715340) logged 17 source and 15 receiver sample-time jumps before starting Orvia. All three full-gain takes had source gaps. The probe's independent sleep reached 341 ms. The [control check](testing.md#isolating-audio-interruptions) now requires a clean recording before launching the engine.
+
 ### Device-free replay
 
 On a physical M1 Pro we used synthetic endpoints with the real engine, worker and gain processing. We alternated builds differing only in their queue code within each paired experiment. No microphone or audio driver was involved.

@@ -151,23 +151,32 @@ jobs:
   blackhole:
     needs: intel
     runs-on: macos-26-intel
-    steps:
-      - uses: actions/checkout@v7.0.1
+    env:
+      ORVIA_ALLOW_FRESH_HOST: "1"
+    outputs:
+      fresh_host: ${{ steps.route.outputs.fresh_host }}
+    steps: &intel_route
+      - &checkout
+        uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
           name: Orvia-macOS-X64
           path: dist
       - name: Open the Intel image and measure the BlackHole route
+        id: route
         timeout-minutes: 6
         run: bash installer/macos/test-package.sh dist/*x86_64.dmg --route
 
   mac:
     needs: intel
     runs-on: macos-26
+    outputs:
+      fresh_host: ${{ steps.route.outputs.fresh_host }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.4"
+      ORVIA_ALLOW_FRESH_HOST: "1"
     steps:
-      - uses: actions/checkout@v7.0.1
+      - *checkout
       - name: Run the native Blood tests on Apple silicon
         run: |
           python3 tools/prepare.py --compiler
@@ -176,10 +185,30 @@ jobs:
           blood --frozen test mix desktop engine orvia --release --engine native
           python3 installer/compile.py arm64 --test-fallback
           python3 tests/launch.py target/fallback/arm64/orvia
-      - uses: actions/download-artifact@v8.0.2
+      - &arm_image
+        uses: actions/download-artifact@v8.0.2
         with:
           name: Orvia-macOS-ARM64
           path: dist
-      - name: Open the Apple silicon image and measure the BlackHole route
+      - &arm_route
+        name: Open the Apple silicon image and measure the BlackHole route
+        id: route
         timeout-minutes: 6
         run: bash installer/macos/test-package.sh dist/*aarch64.dmg --route
+
+  # Only an interrupted direct control before engine startup can request
+  # a second host. Neither replacement can delegate its measurement.
+  fresh-intel:
+    needs: blackhole
+    if: needs.blackhole.outputs.fresh_host == 'true'
+    runs-on: macos-26-intel
+    steps: *intel_route
+
+  fresh-arm:
+    needs: mac
+    if: needs.mac.outputs.fresh_host == 'true'
+    runs-on: macos-26
+    steps:
+      - *checkout
+      - *arm_image
+      - *arm_route

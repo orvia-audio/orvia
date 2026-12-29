@@ -250,9 +250,9 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     double expected = gain ? gain / 400.0 : .25;
     double out_left = analyze("Receiver L", after->left, expected);
     double out_right = analyze("Receiver R", after->right, expected);
-    // A gap in the generator's own loop or a discontinuous device clock
-    // invalidates the recording. Receiver silence alone is a hard failure.
-    if (has_gap(before) || (after->jumps && has_gap(after))) return interrupted_capture;
+    // During the direct control both loops are independent of the engine.
+    // During a gain test receiver silence alone is a hard failure.
+    if (has_gap(before) || ((!gain || after->jumps) && has_gap(after))) return interrupted_capture;
     if (!in_left || !in_right || !out_left || !out_right) return bad_signal;
     if (before->jumps || after->jumps) return interrupted_capture;
     if (gain) {
@@ -262,12 +262,18 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     return pass;
 }
 
+enum { unstable_control = 7 };
+
 static int session(Loop *a, Loop *b) {
     if (!start(a) || !start(b)) return 4;
-    fprintf(stderr, "Control: direct Core Audio on both devices, engine not running\n");
-    int control = measure(a, b, 0);
-    if (control == incomplete) return 2;
-    if (control != pass) fprintf(stderr, "::warning::Direct control failed without Orvia\n");
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        fprintf(stderr, "Control: direct Core Audio on both devices, engine not running, take %d\n", attempt);
+        int control = measure(a, b, 0);
+        if (control == pass) break;
+        if (control != interrupted_capture) return control;
+        fprintf(stderr, "::warning::Direct control interrupted without Orvia\n");
+        if (attempt == 2) return unstable_control;
+    }
     atomic_store(&b->generate, false);
     puts("ready");
     fflush(stdout);
@@ -293,6 +299,12 @@ int main(int argc, char **argv) {
     for (int i = 0; i < cycle; ++i) tone[i] = .25 * sin(i * 440 * (2 * M_PI / rate));
     Loop a = {.device = ids[0], .channels = 16}, b = {.device = ids[1], .channels = 2};
     int result = session(&a, &b);
+    if (result == unstable_control) {
+        stop(&b);
+        stop(&a);
+        puts("unstable control");
+        return result;
+    }
     // Keep injecting until the worker stops. Otherwise the diagnostic
     // trace would report shutdown silence as the longest interruption.
     if (result) {

@@ -57,7 +57,7 @@ def loops(work):
 
 
 def read_probe(probe, observe=None):
-    deadline = time.monotonic() + (55 if observe else 30)
+    deadline = time.monotonic() + (55 if observe else 40)
     while time.monotonic() < deadline:
         if observe:
             observe()
@@ -72,15 +72,20 @@ def read_probe(probe, observe=None):
 
 
 def test(engine, work, tone):
+    """Return False only for two interrupted controls before the engine starts."""
     # Keep the same native clients alive across the control and both gains.
     with subprocess.Popen([tone, "--session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
-            if read_probe(probe) != "ready":
+            response = read_probe(probe)
+            if response == "unstable control" and probe.wait(timeout=5) == 7:
+                return False
+            if response != "ready":
                 raise RuntimeError("Unexpected response from the tone generator")
             check_gain(engine, work, probe)
             print(0, file=probe.stdin, flush=True)
             if probe.wait(timeout=5) != 0:
                 raise RuntimeError(f"Tone generator exited with status {probe.returncode}")
+            return True
         finally:
             if probe.poll() is None:
                 probe.kill()
@@ -153,6 +158,16 @@ def interrupted(*_):
     raise KeyboardInterrupt
 
 
+def require_fresh_host():
+    # Called only after driver cleanup. The replacement job has no further
+    # handoff and must complete both gains on the same packaged build.
+    if os.getenv("ORVIA_ALLOW_FRESH_HOST") != "1":
+        raise RuntimeError("Both direct controls were interrupted before engine startup")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        print("fresh_host=true", file=output)
+    print("::warning::Both direct controls were interrupted. A fresh Mac must measure this package.")
+
+
 if __name__ == "__main__":
     if sys.platform != "darwin" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("The driver test requires an ephemeral macOS runner")
@@ -172,4 +187,6 @@ if __name__ == "__main__":
                 time.sleep(.5)
             else:
                 raise RuntimeError("Both virtual loops must be available")
-            test(Path(sys.argv[1]).resolve(strict=True), work, tone)
+            measured = test(Path(sys.argv[1]).resolve(strict=True), work, tone)
+        if not measured:
+            require_fresh_host()

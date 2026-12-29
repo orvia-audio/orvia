@@ -102,7 +102,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
     let monitor = Monitor {}
     defer monitor.devices.close()
     let observation = Observation {}
-    let next_default = std.perf.now_ns()+2000000000
+    let default_input = DefaultInput { next: std.perf.now_ns()+2000000000 }
     let running = true
     let streaming = false
     loop {
@@ -110,9 +110,8 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
         if !data.same_route(initial) { break }
         let now = std.perf.now_ns()
         let changed = false
-        if data.input is .None && now >= next_default {
-            next_default = now+2000000000
-            changed = default_changed(route.input)
+        if data.input is .None && now >= default_input.next {
+            changed = default_input.changed(now,route.input.id,desktop.route_devices(.None))
         }
         if changed || !route.devices.healthy() {
             // A backend can report a disconnect before the first poll.

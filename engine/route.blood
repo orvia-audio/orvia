@@ -30,19 +30,44 @@ fn Pair.open(source: desktop.Device, dest: desktop.Device, monitor: bool) -> Pai
 struct Route { devices: Pair, input: desktop.Device, output: desktop.Device }
 
 fn connect(s: desktop.Settings) -> Route needs { desktop.Audio } fails { desktop.Unavailable } {
-    let list = desktop.route_devices(s.output)
+    let list = desktop.route_devices(s.output) ?? []
     let output = desktop.find(list.view_of(),.Output,s.output)?
     let input = desktop.find(list.view_of(),.Input,s.input)?
     let devices = Pair.open(input,output,false)?
     Route { devices, input, output }
 }
 
-fn default_changed(d: desktop.Device) -> bool needs { desktop.Audio } {
-    let list = desktop.devices()
+@derive(Copy)
+struct DefaultInput { next: u64, retry: bool = false }
+
+fn DefaultInput.changed(mut check: DefaultInput, now: u64, id: str, scan: Option<Vec<desktop.Device>>) -> bool {
+    // A failed enumeration says nothing about the active mic. Retry on
+    // the next menu poll, once. Never delay a confirmed change or loss.
+    let .Some(list) = scan else {
+        if check.retry { return true }
+        check.retry = true
+        return false
+    }
+    check.retry = false
+    check.next = now+2000000000
     for current in list {
-        if current.port is .Input && current.preferred { return current.id != d.id }
+        if current.port is .Input && current.preferred { return current.id != id }
     }
     true
+}
+
+test "only a failed default mic scan gets one retry" {
+    let check = DefaultInput { next: 10 }
+    let mic = desktop.Device { id: "one", name: "Mic", port: .Input, preferred: true }
+    assert !check.changed(10,"one",.None) && check.next <= 10
+    assert !check.changed(20,"one",.Some([mic.clone()])) && check.next == 2000000020
+    assert !check.changed(2000000020,"one",.None)
+    assert check.changed(2000000030,"one",.None)
+    check = DefaultInput { next: 10 }
+    assert check.changed(10,"one",.Some([]))
+    assert check.changed(10,"two",.Some([mic.clone()]))
+    mic.port = .Receiver
+    assert check.changed(10,"one",.Some([mic.clone()]))
 }
 
 struct Monitor {

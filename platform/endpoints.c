@@ -20,6 +20,43 @@
 #endif
 
 #ifndef _WIN32
+// Opt-in callback diagnostics. Each device has a single writer. Report only
+// counts and monotonic times after uninit, never samples or device names.
+typedef struct {
+    uint64_t last, interval, late_at, quiet, longest, quiet_at, frames;
+    uint32_t smallest, largest;
+    bool audible;
+} Timing;
+
+typedef struct {
+    ma_device device;
+    Timing timing;
+    bool trace;
+} AppleDevice;
+
+static void observe_callback(Timing *t, const float *samples, uint32_t count, uint32_t channels,
+                             uint64_t now) {
+    if (t->last && now-t->last > t->interval) {
+        t->interval = now-t->last;
+        t->late_at = now;
+    }
+    t->last=now;
+    t->frames+=count;
+    if (!t->smallest || count<t->smallest) t->smallest=count;
+    if (count>t->largest) t->largest=count;
+    if (!channels) return;
+    for (uint32_t i=0; i<count; ++i) {
+        if (samples && (fabsf(samples[i*channels])>=.0001f ||
+                        fabsf(samples[i*channels+(channels>1)])>=.0001f)) {
+            t->audible=true;
+            t->quiet=0;
+        } else if (t->audible && ++t->quiet>t->longest) {
+            t->longest=t->quiet;
+            t->quiet_at=now;
+        }
+    }
+}
+
 int audio_discover(Endpoints *list, const char *required_output) {
     (void)required_output;
     ma_context ctx;
@@ -47,6 +84,11 @@ static void callback(ma_device *device, void *out, const void *in, ma_uint32 fra
     Stream *s=device->pUserData;
     if (s->input) audio_capture(s,in,frames,device->capture.channels);
     else audio_playback(s,out,frames,device->playback.channels);
+#ifndef _WIN32
+    AppleDevice *apple=(AppleDevice*)device;
+    if (apple->trace) observe_callback(&apple->timing,s->input ? in : out,frames,
+        s->input ? device->capture.channels : device->playback.channels,atomic_load(&s->last));
+#endif
 }
 
 static void changed(const ma_device_notification *n) {
@@ -82,8 +124,16 @@ int audio_start(Stream *s, const char *name) {
         config.playback.pDeviceID=&id;
         config.playback.format=ma_format_f32;
     }
+#ifdef _WIN32
     ma_device *device=calloc(1,sizeof(*device));
     if (!device) return 0;
+#else
+    AppleDevice *apple=calloc(1,sizeof(*apple));
+    if (!apple) return 0;
+    const char *trace=getenv("ORVIA_AUDIO_TRACE");
+    apple->trace=trace && !strcmp(trace,"1");
+    ma_device *device=&apple->device;
+#endif
     if (ma_device_init(NULL,&config,device)!=MA_SUCCESS) { free(device); return 0; }
     s->backend=device;
     return ma_device_start(device)==MA_SUCCESS;
@@ -91,5 +141,16 @@ int audio_start(Stream *s, const char *name) {
 
 void audio_stop(Stream *s) {
     ma_device_uninit(s->backend);
+#ifndef _WIN32
+    AppleDevice *apple=s->backend;
+    if (apple->trace) {
+        const Timing *t=&apple->timing;
+        fprintf(stderr, "Engine %s: %llu frames, callbacks %u..%u, longest interval %llu ms at %llu, "
+                "longest near-silence after start %.2f ms at %llu, missing %llu, dropped %llu\n",
+                s->input ? "capture" : "playback", t->frames, t->smallest, t->largest, t->interval,
+                t->late_at, t->longest/48.0, t->quiet_at,
+                (unsigned long long)atomic_load(&s->missing), (unsigned long long)atomic_load(&s->dropped));
+    }
+#endif
     free(s->backend);
 }

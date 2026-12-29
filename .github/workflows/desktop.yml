@@ -157,8 +157,6 @@ jobs:
         with:
           name: Orvia-macOS-X64
           path: dist
-      - name: Prepare the Core Audio probe
-        run: python3 tools/prepare.py
       - name: Open the Intel image and measure the BlackHole route
         timeout-minutes: 6
         run: bash installer/macos/test-package.sh dist/*x86_64.dmg --route
@@ -182,5 +180,6 @@ jobs:
         with:
           name: Orvia-macOS-ARM64
           path: dist
-      - name: Verify and launch the packaged Apple silicon application
-        run: bash installer/macos/test-package.sh dist/*aarch64.dmg
+      - name: Open the Apple silicon image and measure the BlackHole route
+        timeout-minutes: 6
+        run: bash installer/macos/test-package.sh dist/*aarch64.dmg --route

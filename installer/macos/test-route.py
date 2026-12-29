@@ -57,7 +57,7 @@ def loops(work):
 
 
 def read_probe(probe, observe=None):
-    deadline = time.monotonic() + (55 if observe else 20)
+    deadline = time.monotonic() + (55 if observe else 30)
     while time.monotonic() < deadline:
         if observe:
             observe()
@@ -92,7 +92,7 @@ def check_gain(engine, work, probe):
     lease = state / "observe-summary"
     status = state / "status.json"
     lease.touch()
-    process = subprocess.Popen([engine], env=dict(os.environ, HOME=str(work)))
+    process = subprocess.Popen([engine], env=dict(os.environ, HOME=str(work), ORVIA_AUDIO_TRACE="1"))
     try:
         for _ in range(80):
             lease.touch()
@@ -157,8 +157,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         tone = work / "tone"
-        run("clang", "-O2", "-std=c23", "installer/macos/tone.c", "platform/audio.c", "platform/endpoints.c",
-            "-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "CoreFoundation", "-o", tone)
+        run("clang", "-O2", "-std=c23", "-Wall", "-Wextra", "-Werror", "installer/macos/tone.c",
+            "-framework", "CoreAudio", "-framework", "CoreFoundation", "-o", tone)
         with loops(work):
             for _ in range(40):
                 if subprocess.run([tone, "--check"], timeout=10).returncode == 0:

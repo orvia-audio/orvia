@@ -254,6 +254,42 @@ static void device_periods(void) {
     run_periods(4096,480,420,0,0,5,0);
     run_periods(3840,3840,576,0,0,20,0);
     run_periods(1920,1920,384,0,0,0,25);
+    // A single 40 ms delay on a 60 ms route is still inside the stall
+    // deadline. Check every millisecond of relative callback phase.
+    for (size_t phase=48; phase<=2880; phase+=48) {
+        run_periods(2880,2880,phase,0,0,40,0);
+        run_periods(2880,2880,phase,0,0,0,40);
+    }
+    run_periods(2880,2880,25*48,1,0,32,0);
+}
+
+// The worker can wake after a second capture callback. Keep the tail of
+// the fresh burst even when it arrives before the consumer expires the old one.
+static void pending_bursts(void) {
+    enum { frames=2880 };
+    Frame signal[frames], block[BLOCK];
+    for (int i=0; i<frames; ++i) signal[i]=sample(i+1);
+    for (int stale=0; stale<=1; ++stale) {
+        simulated_ms=1000;
+        Stream *in=open_stream(1,1,NULL);
+        uint64_t mic=(uint64_t)in;
+        audio_capture(in,NULL,frames,2);
+        simulated_ms+=60;
+        audio_capture(in,signal,frames,2);
+        if (stale) simulated_ms+=41;
+        else for (int i=0; i<frames; i+=BLOCK) {
+            assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
+            for (int j=0; j<BLOCK; ++j) assert(!block[j].left && !block[j].right);
+        }
+        for (int i=0; i<frames; i+=BLOCK) {
+            assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
+            assert(!memcmp(block,signal+i,sizeof(block)));
+        }
+        assert(orvia_audio_counter(mic,2)==(stale ? frames : 0));
+        assert(!orvia_audio_counter(mic,3));
+        orvia_audio_close(mic);
+    }
+    simulated_ms=0;
 }
 
 static void resume_large_period(void) {
@@ -427,6 +463,7 @@ int main(void) {
     capture_deadline();
     live_route();
     device_periods();
+    pending_bursts();
     resume_large_period();
     interpolation_limit();
     stalled_large_period(0);

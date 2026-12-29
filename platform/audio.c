@@ -12,7 +12,10 @@
 #include <errno.h>
 #endif
 
-enum { BLOCK = 480, FRAMES_PER_MS = BLOCK/10, STALL_MS = 100 };
+enum {
+    BLOCK = 480, FRAMES_PER_MS = BLOCK/10, STALL_MS = 100,
+    INPUT_LIMIT = STALL_MS*FRAMES_PER_MS, OUTPUT_LIMIT = 2*INPUT_LIMIT
+};
 _Static_assert(sizeof(Frame) == 8 && ATOMIC_LLONG_LOCK_FREE == 2, "real-time queue requires lock-free counters");
 
 uint64_t audio_ticks(void) {
@@ -218,11 +221,22 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
     // the block. Protect short writes on routes already over 100 ms.
     // Direct monitoring has no block boundary.
     if (period && n<=2*BLOCK && goal>STALL_MS*FRAMES_PER_MS && s->partial_block) goal+=BLOCK;
-    if (goal>s->capacity-margin) goal=s->capacity-margin;
-    // Give an active long-period route the same three blocks of scheduling
-    // slack as normal playback. This deadline does not change the fill goal.
-    const size_t span = goal+3*BLOCK;
-    const size_t span_ms = (span < s->capacity ? span : s->capacity)/FRAMES_PER_MS;
+    // With long capture periods a single late burst can exhaust the
+    // one-block margin. Add up to three blocks on first start. Allow
+    // 40 ms of playback jitter plus one tick for timestamp rounding.
+    const size_t slack = 4*BLOCK+FRAMES_PER_MS;
+    const size_t restart = goal;
+    if (period>3*BLOCK) {
+        const size_t ceiling = goal<=INPUT_LIMIT ? INPUT_LIMIT-margin : OUTPUT_LIMIT-slack;
+        const size_t extra = period-3*BLOCK;
+        if (goal<ceiling) {
+            goal += extra<3*BLOCK ? extra : 3*BLOCK;
+            if (goal>ceiling) goal=ceiling;
+        }
+    }
+    if (goal>OUTPUT_LIMIT-margin) goal=OUTPUT_LIMIT-margin;
+    const size_t span = goal+slack;
+    const size_t span_ms = (span < OUTPUT_LIMIT ? span : OUTPUT_LIMIT)/FRAMES_PER_MS;
     size_t age_ms = STALL_MS;
     if (span_ms>STALL_MS && now<=previous+STALL_MS && w>r &&
         now<=s->times[(w-1)%s->capacity]+STALL_MS) age_ms=span_ms;
@@ -243,11 +257,15 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
     if (!s->playing && w>r && long_period) {
         const uint64_t first = s->times[r%s->capacity];
         const uint64_t elapsed = period+(now>first ? now-first : 0)*FRAMES_PER_MS;
-        done = elapsed<goal ? goal-elapsed : 0;
+        // After a real interruption resume promptly. The clock correction
+        // below can rebuild the extra reserve without a longer silent prefix.
+        const bool resuming = atomic_load(&s->started);
+        const size_t start = resuming && restart<goal ? restart : goal;
+        done = elapsed<start ? start-elapsed : 0;
         ready = done<n && n-done<w-r;
         if (!ready) done=0;
         // Leading silence is free only on the very first start.
-        if (done && atomic_load(&s->started))
+        if (done && resuming)
             atomic_fetch_add_explicit(&s->missing,done,memory_order_relaxed);
     }
     if (s->playing || ready) {
@@ -312,7 +330,11 @@ uint64_t orvia_audio_open(const char *id, size_t size, uint32_t input,
     s->input=input;
     s->live=live;
     s->monitor=(Stream*)monitor;
-    s->capacity=monitor ? 1 : live ? (input ? BLOCK*10 : BLOCK*20) : input ? BLOCK*1000 : BLOCK*100;
+    // A producer can publish a full callback before the consumer gets to
+    // discard stale frames. Make room for that burst without extending the
+    // lifetime of queued audio or dropping the newest frames first.
+    s->capacity=monitor ? 1 : live ? (input ? INPUT_LIMIT : OUTPUT_LIMIT)+INPUT_LIMIT :
+                input ? BLOCK*1000 : BLOCK*100;
     s->pcm=calloc(s->capacity,sizeof(Frame));
     if (live) s->times=calloc(s->capacity,sizeof(uint64_t));
     if (input && !monitor) s->wake=new_wake();

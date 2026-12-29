@@ -183,3 +183,57 @@ jobs:
       - name: Open the Apple silicon image and measure the BlackHole route
         timeout-minutes: 6
         run: bash installer/macos/test-package.sh dist/*aarch64.dmg --route
+      - name: Isolate process activity policy on the same Apple silicon VM
+        if: success() || failure()
+        timeout-minutes: 10
+        run: |
+          export PATH="$PWD/target/blood:$PATH"
+          scratch=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$scratch"
+          (
+            cd "$scratch"
+            python3 tools/prepare.py
+            blood pkg fetch
+            blood --frozen build engine.main --opt 3 -o active
+            python3 - <<'PY'
+          from pathlib import Path
+          file = Path("platform/endpoints.c")
+          before = file.read_text()
+          call = "apple->activity=audio_begin_activity();"
+          assert before.count(call) == 1
+          file.write_text(before.replace(call, "apple->activity=NULL;"))
+          PY
+            blood --frozen build engine.main --opt 3 -o ordinary
+            if cmp -s active ordinary; then exit 1; fi
+            clang -O2 -std=c23 -Wall -Wextra -Werror installer/macos/tone.c -framework CoreAudio -framework CoreFoundation -o probe
+            python3 -u - <<'PY'
+          import os, pathlib, runpy, signal, subprocess, sys, tempfile, time
+          if sys.platform != "darwin" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+              raise SystemExit("Requires disposable macOS runner")
+          route = runpy.run_path("installer/macos/test-route.py")
+          signal.signal(signal.SIGTERM, route["interrupted"])
+          probe = pathlib.Path("probe").resolve()
+          errors = []
+          with tempfile.TemporaryDirectory() as tmp:
+              work = pathlib.Path(tmp)
+              with route["loops"](work):
+                  for _ in range(40):
+                      if subprocess.run([probe, "--check"], timeout=10).returncode == 0:
+                          break
+                      time.sleep(.5)
+                  else:
+                      raise RuntimeError("Test loops unavailable")
+                  for index, name in enumerate(["ordinary", "active", "active", "ordinary"]):
+                      print("ACTIVITY TRIAL", index+1, name)
+                      try:
+                          route["test"](pathlib.Path(name).resolve(), work/str(index), probe)
+                      except RuntimeError as exc:
+                          if not str(exc).startswith("Tone measurement failed with status "):
+                              raise
+                          print("ACTIVITY FAILURE", index+1, name, exc)
+                          errors.append(name)
+          print("ACTIVITY failed takes by trial", errors)
+          if "active" in errors:
+              raise RuntimeError("A stream with the activity policy failed an independent measurement")
+          PY
+          )

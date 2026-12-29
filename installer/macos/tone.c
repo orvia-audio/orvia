@@ -102,7 +102,7 @@ static void observe(Reading *r, float previous, float value) {
 }
 
 static double analyze(const char *label, const Reading readings[windows], double expected) {
-    int crossings = 0, clean = 0, valid = 1;
+    int crossings = 0, clean = 0;
     double energy = 0;
     for (int i = 0; i < windows; ++i) {
         Reading r = readings[i];
@@ -111,14 +111,14 @@ static double analyze(const char *label, const Reading readings[windows], double
         double level = sqrt(r.energy / rate);
         fprintf(stderr, "%s window %d: %.1f Hz, amplitude %.5f, longest near-silence %.2f ms\n",
                 label, i + 1, r.crossings / 2.0, level, r.longest / 48.0);
-        if (abs(r.crossings - 880) > 12 || !(fabs(level / expected - 1) <= .05)) valid = 0;
-        else if (r.longest < 48) ++clean;
+        if (abs(r.crossings - 880) <= 12 && fabs(level / expected - 1) <= .05 && r.longest < 48)
+            ++clean;
     }
     double hz = crossings / (2.0 * windows);
     double level = sqrt(energy / (rate * windows));
     fprintf(stderr, "%s: %.2f Hz, amplitude %.5f, %d/%d clean windows\n", label, hz, level, clean, windows);
     if (clean != windows) fprintf(stderr, "::warning::%s had an interrupted or out-of-range window\n", label);
-    if (!valid || clean < windows - 1) return 0;
+    if (clean != windows) return 0;
     return level;
 }
 
@@ -141,6 +141,11 @@ static void add_sample(Trace *t, Frame sample) {
             }
         } else t->quiet = 0;
         int slot = (t->frames - rate) / span;
+        if (slot && (t->frames - rate) % span == 0) {
+            // Don't split an interruption between adjacent windows.
+            t->left[slot].quiet = t->left[slot-1].quiet;
+            t->right[slot].quiet = t->right[slot-1].quiet;
+        }
         observe(&t->left[slot], t->previous.left, sample.left);
         observe(&t->right[slot], t->previous.right, sample.right);
     }
@@ -198,7 +203,7 @@ static OSStatus callback(AudioObjectID id, const AudioTimeStamp *now, const Audi
         size_t frames = src->mDataByteSize / (channels * sizeof(float));
         uint64_t ms = ticks();
         if (t->frames) {
-            if (stamp->mSampleTime != t->next) ++t->jumps;
+            if (t->frames >= rate && stamp->mSampleTime != t->next) ++t->jumps;
             if (ms - t->previous_ms > t->interval) {
                 t->interval = ms - t->previous_ms;
                 t->late_at = ms;
@@ -232,7 +237,7 @@ static void report(const char *name, const Trace *t) {
             name, t->jumps, t->interval, t->late_at, t->longest / 48.0, t->quiet_at);
 }
 
-enum { pass, incomplete, external_gap, bad_signal };
+enum { pass, incomplete, interrupted_capture, bad_signal };
 
 static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     if (!check_periods(verify)) return incomplete;
@@ -256,10 +261,11 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
     double expected = gain ? gain / 400.0 : .25;
     double out_left = analyze("Receiver L", after->left, expected);
     double out_right = analyze("Receiver R", after->right, expected);
-    if (!in_left || !in_right || !out_left || !out_right) {
-        if (has_gap(before) || (after->jumps && has_gap(after))) return external_gap;
-        return bad_signal;
-    }
+    // A gap in the generator's own loop or a discontinuous device clock
+    // invalidates the recording. Receiver silence alone is a hard failure.
+    if (has_gap(before) || (after->jumps && has_gap(after))) return interrupted_capture;
+    if (!in_left || !in_right || !out_left || !out_right) return bad_signal;
+    if (before->jumps || after->jumps) return interrupted_capture;
     if (gain) {
         printf("%.7f\n", (out_left + out_right) / 2);
         fflush(stdout);
@@ -279,12 +285,12 @@ static int session(Loop *a, Loop *b) {
     for (int gain = 100; gain >= 50; gain -= 50) {
         int command;
         if (scanf("%d", &command) != 1 || command != gain) return 5;
-        int result = external_gap;
-        for (int attempt = 1; attempt <= 3 && result == external_gap; ++attempt) {
+        int result = interrupted_capture;
+        for (int attempt = 1; attempt <= 3 && result == interrupted_capture; ++attempt) {
             fprintf(stderr, "Gain %d%%, complete take %d\n", gain, attempt);
             result = measure(a, b, gain);
-            if (result == external_gap)
-                fprintf(stderr, "::warning::Source gap or receiver gap with sample-time discontinuity\n");
+            if (result == interrupted_capture)
+                fprintf(stderr, "::warning::Source gap or discontinuous Core Audio sample time\n");
         }
         if (result != pass) return result;
     }

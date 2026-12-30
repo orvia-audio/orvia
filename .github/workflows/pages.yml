@@ -2,7 +2,7 @@ name: GitHub Pages
 on:
   push:
     branches: [main]
-    paths:
+    paths: &site-paths
       - "site/**"
       - "tests/ui/snapshots/**"
       - "docs/samples/*.flac"
@@ -12,30 +12,40 @@ on:
       - "assets/tabler/**"
       - "LICENSE"
       - ".github/workflows/pages.yml"
+  pull_request:
+    paths: *site-paths
   workflow_dispatch:
 permissions:
   contents: read
-  pages: write
-  id-token: write
 concurrency:
-  group: github-pages
+  group: github-pages-${{ github.event.pull_request.number || 'production' }}
   cancel-in-progress: false
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/configure-pages@v6.0.0
-      - run: node --test site/review/pulls.test.mjs
-      - run: python3 site/build.py
+          persist-credentials: false
+      - run: node site/build.mjs
+      - run: node --test site/build.test.mjs site/review/pulls.test.mjs
       - uses: actions/upload-pages-artifact@v5.0.0
+        if: github.event_name != 'pull_request'
         with:
           path: dist/pages
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v6.0.0
       - name: Publish the site
         id: deploy
         uses: actions/deploy-pages@v5.0.1

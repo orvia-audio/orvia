@@ -108,9 +108,55 @@ pub fn Audition.apply(a: Audition, mut s: Settings) {
     if a.tone is .Some(t) { s.set_tone(t) }
 }
 
+// Each point stays a two-element JSON array for older mixers and engines.
+@derive(Copy, Eq)
+pub struct Peak { before: u8, after: u8 }
+
+fn read_peak(bytes: [u8], mut at: u64, depth: u64) -> Peak fails { std.json.Bad } {
+    if depth >= std.json.MAX_DEPTH {
+        fail std.json.Bad { at, expected: "peak within JSON depth limit", found: .OpenList }
+    }
+    let token = std.json.lex(bytes,mut at)
+    if !(token is .OpenList) { fail std.json.Bad { at, expected: "[", found: token } }
+    let before: u8 = std.Json.from_json_at(bytes,mut at,depth+1)?
+    token = std.json.lex(bytes,mut at)
+    if !(token is .Comma) { fail std.json.Bad { at, expected: ",", found: token } }
+    let after: u8 = std.Json.from_json_at(bytes,mut at,depth+1)?
+    token = std.json.lex(bytes,mut at)
+    if !(token is .CloseList) { fail std.json.Bad { at, expected: "]", found: token } }
+    Peak { before, after }
+}
+
+impl std.Json for Peak {
+    // The first encoding pass also counts bytes beyond its scratch buffer.
+    @inline
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if at < out.len() { out[at] = '[' }
+        at += 1
+        std.Json.to_json(x.before,mut out,mut at)
+        if at < out.len() { out[at] = ',' }
+        at += 1
+        std.Json.to_json(x.after,mut out,mut at)
+        if at < out.len() { out[at] = ']' }
+        at += 1
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        read_peak(bytes,mut at,0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        read_peak(bytes,mut at,depth)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "peak", found: .Missing }
+    }
+}
+
 @derive(Eq, std.Json)
 pub struct Signal {
-    peaks: Vec<Vec<u8>> = []
+    peaks: Vec<Peak> = []
     attenuation_db: Option<f32> = .None
 }
 

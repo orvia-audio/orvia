@@ -76,7 +76,8 @@ fn trace(mut c: ui.canvas.Ctx, chart: desktop.Signal, width: f32, channel: u64, 
     let previous = point(0.0,0.0,1.0)
     for i in 0..n {
         let x = (200-n+i).to_f32()*dx
-        let y = 61.0-chart.peaks[i][channel].to_f32().min(60.0)
+        let level = if channel == 0 { chart.peaks[i].before } else { chart.peaks[i].after }
+        let y = 61.0-level.to_f32().min(60.0)
         let p = point(x,y,1.0)
         if area { c.line(p,point(x,61.0,1.0),st) }
         else if i > 0 { c.line(previous,p,st) }

@@ -11,7 +11,7 @@ fn fixture(name: str, ja: bool) -> Panel {
     for i in 0..200 {
         let delta = ((i%35).to_f32()-15.0).abs().to_u8()
         let level = 12u8+delta+(i%9).to_u8()
-        status.signal.peaks.push([level,level-8])
+        status.signal.peaks.push(desktop.Peak { before: level, after: level-8 })
     }
     status.signal.attenuation_db = .Some(8.0)
     let spectrum = name.starts_with("mixer-spectrum")

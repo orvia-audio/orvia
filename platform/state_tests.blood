@@ -31,7 +31,7 @@ test "auditions expire at fourteen seconds, reject future stamps and require an 
 
 test "status and event formats interoperate with existing clients" {
     let status = Status { observed: Stamp.from_ns(20000000001), spectrum: .Some(mix.Spectrum {}) }
-    status.signal.peaks.push([5,7])
+    status.signal.peaks.push(Peak { before: 5, after: 7 })
     let text = std.json.encode<Status>(status)
     assert text.contains("[[5,7]]")
     assert !text.contains("stream_started")
@@ -43,4 +43,20 @@ test "status and event formats interoperate with existing clients" {
     let entry = Entry { timestamp: "1", event: Event.Noise(.None).wire() }
     let decoded = std.json.decode<Entry>(std.json.encode<Entry>(entry))?
     assert decoded.kind() == Event.Noise(.None)
+}
+
+test "waveform pairs keep the existing JSON shape and reject incomplete or invalid data" {
+    let pair = Peak { before: 0, after: 255 }
+    assert std.json.encode<Peak>(pair) == "[0,255]"
+    assert std.json.decode<Peak>(" [ 0 , 255 ] ")? == pair
+    for text in ["[]","[1]","[1,]","[1,2,3]","[1 2]","[1,256]","[-1,2]","[1,null]","[1,2","{}","null"] {
+        assert (try std.json.decode<Peak>(text)) is .Err(_)
+    }
+    let short = [0u8; 3]
+    let at = 0u64
+    std.Json.to_json(pair,mut short,mut at)
+    assert at == 7 && short[0] == '[' && short[1] == '0' && short[2] == ','
+    let status = Status { observed: Stamp {} }
+    for i in 0..200 { status.signal.peaks.push(Peak { before: i.to_u8(), after: (199-i).to_u8() }) }
+    assert std.json.decode<Status>(std.json.encode<Status>(status))? == status
 }

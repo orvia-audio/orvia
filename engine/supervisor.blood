@@ -102,6 +102,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
     let monitor = Monitor {}
     defer monitor.devices.close()
     let observation = Observation {}
+    let snap = Snapshot {}
     let default_input = DefaultInput { next: std.perf.now_ns()+2000000000 }
     let running = true
     let started: Option<desktop.Stamp> = .None
@@ -136,7 +137,7 @@ fn Supervisor.stream(mut s: Supervisor, route: Route, initial: desktop.Settings,
             ack = .Some(a.started)
         }
         let request = Request { controls: data.controls(), meters: view.waveform, spectrum: view.spectrum }
-        let snap = bus.with_mutex { mut e => e.snapshot(request) }
+        snap.refresh(bus,request)
         monitor.update(data,route.output,now)
         observation.update(snap,view.spectrum,std.perf.now_ns())
         let report = desktop.Status {

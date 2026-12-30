@@ -31,6 +31,12 @@ fn Reader.reserve(mut r: Reader, bytes: u64) -> u64 {
     start
 }
 
+fn Reader.scalar(mut r: Reader) -> f32 needs { Kernels } {
+    let value = [0.0f32; 1]
+    Kernels.read(r.reserve(4), mut value)
+    value[0]
+}
+
 fn Reader.floats(mut r: Reader, count: u64) -> Vec<f32> needs { Kernels } {
     let a = Vec.filled(count, 0.0f32)
     Kernels.read(r.reserve(4*count), mut a.slice_mut(0,count))
@@ -112,7 +118,7 @@ fn Network.load() -> Network needs { Kernels } {
     let encoder = r.gru()
     let enc_out = r.matrix(16,16,32)
     let snr = r.floats(512)
-    let snr_bias = r.floats(1)[0]
+    let snr_bias = r.scalar()
     r.decoder = true
     let erb_in = r.matrix(16,32,16)
     let erb1 = r.gru()
@@ -123,7 +129,7 @@ fn Network.load() -> Network needs { Kernels } {
     let up1 = r.up()
     let path = r.path()
     let output = r.floats(3*64)
-    let output_bias = r.floats(1)[0]
+    let output_bias = r.scalar()
     let df_in = r.matrix(8,64,32)
     let df_gru1 = r.gru()
     let df_gru2 = r.gru()

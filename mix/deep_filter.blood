@@ -245,9 +245,11 @@ pub struct DeepFilter {
 
 fn window960() -> [f32; 960] {
     let w = [0.0f32; 960]
-    for i in 0..960 {
+    // Sine is symmetric about the half-sample center of this window.
+    for i in 0..480 {
         let s = (0.5*f64.PI*(i.to_f64()+0.5)/480.0).sin()
         w[i] = (0.5*f64.PI*s*s).sin().to_f32()
+        w[959-i] = w[i]
     }
     w
 }

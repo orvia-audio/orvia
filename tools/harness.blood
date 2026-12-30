@@ -167,3 +167,22 @@ fn report(dir: str) -> Report needs { std.sys.Fs } {
 fn windows_offline() -> str {
     r#"{"input":"wasapi:{0.0.1.00000000}.{00000000-0000-0000-0000-000000000098}","output":"wasapi:{0.0.0.00000000}.{00000000-0000-0000-0000-000000000099}","check_updates_automatically":false}"#
 }
+
+// Openbox advertises _NET_SUPPORTING_WM_CHECK before it can manage
+// clients. A MapRequest in that interval can leave the first window
+// unmapped indefinitely. Wait for its startup command on this X server.
+fn Environment.openbox(env: Environment) -> std.sys.IoChild needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let id = std.sys.Process.pid()
+    let mark = "xprop -root -f _ORVIA_WM_READY 32c -set _ORVIA_WM_READY $id"
+    let manager = env.start(["openbox","--sm-disable","--startup",mark])?
+    errdefer stop_child(move manager)
+    let deadline = Deadline.after(10)
+    let query = ["xprop","-root","-notype","_ORVIA_WM_READY"]
+    while std.text.trim(env.output(query,10)?) != "_ORVIA_WM_READY = $id" {
+        running(mut manager,"Openbox")?
+        deadline.again("Openbox did not finish starting")?
+    }
+    move manager
+}

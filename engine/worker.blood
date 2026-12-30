@@ -109,8 +109,7 @@ fn process(move args: (Pair,std.sync.Shared<std.sync.Mutex<Exchange>>)) needs { 
     let input = devices.input
     let output = devices.output
     let request = shared.with_mutex { mut e => e.request }
-    let current = request.controls
-    let processor = mix.Processor.new(current)
+    let processor = mix.Processor.new(request.controls)
     let block = [0.0f32; 960]
     let contiguous = true
     desktop.Audio.worker(input,output,1)
@@ -123,15 +122,11 @@ fn process(move args: (Pair,std.sync.Shared<std.sync.Mutex<Exchange>>)) needs { 
         request = next ?? request
         if request.stop { break }
         if n != mix.BLOCK { continue }
-        let c = request.controls
-        if current.method != c.method || current.average != c.average {
+        if !processor.reconfigure(request.controls) {
             desktop.Audio.worker(input,output,0)
-            processor = mix.Processor.new(c)
+            processor = mix.Processor.new(request.controls)
             desktop.Audio.worker(input,output,1)
-        } else if current.tone != c.tone || current.limit_db != c.limit_db {
-            processor.adjust(c.tone,c.limit_db)
         }
-        current = c
         let levels = processor.process(mut block,request.meters)
         let _ = desktop.Audio.forward(input,output,block)
         let stamp = std.perf.now_ns()

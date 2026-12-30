@@ -76,6 +76,109 @@ test "mono streams split during a ramp and keep independent histories without al
     }
 }
 
+test "a live channel change on mirrored input preserves the signal and gain envelope" {
+    provide { Kernels } {
+        let methods: [Method; 4] = [.Off,.DeepFilterNet3,.RnNoise,.WebRtc]
+        for method in methods {
+            let c = Controls { method }
+            let live = Processor.new(c)
+            let reference = Processor.new(c)
+            let start = std.perf.heap_allocs()
+            for n in 0..64 {
+                c.average = n%7 < 4
+                if n == 14 { c.tone = Tone { gain_percent: 170, low_cut_hz: 80, compressor_ratio: 3 } }
+                if n == 28 { c.tone.gain_percent = 0; c.limit_db = 12 }
+                if n == 35 { c.tone = Tone {}; c.limit_db = 100 }
+                assert live.reconfigure(c)
+                reference.adjust(c.tone,c.limit_db)
+                let block = [0.0f32; 960]
+                for i in 0..480 {
+                    block[2*i] = ((480*n+i).to_f32()*0.055).sin()*0.45
+                    block[2*i+1] = block[2*i]
+                }
+                let expected = block
+                let meters = n%3 != 0
+                let levels = reference.process(mut expected,meters)
+                assert live.process(mut block,meters) == levels
+                for i in 0..960 {
+                    assert block[i].to_bits() == expected[i].to_bits()
+                    if n > 28 && n < 35 { assert block[i] == 0.0 }
+                }
+            }
+            assert std.perf.heap_allocs() == start
+        }
+    }
+}
+
+test "independent channels drain in order and can reverse a switch without losing a frame" {
+    provide { Kernels } {
+        let c = Controls { limit_db: 0 }
+        let p = Processor.new(c)
+        let delayed = [[0.0f32; 960]; 3]
+        let start = std.perf.heap_allocs()
+        for n in 0..36 {
+            c.average = (n >= 6 && n < 15) || n == 18 || (n >= 20 && n < 23)
+            assert p.reconfigure(c)
+            let old = delayed[n%3]
+            let block = [0.0f32; 960]
+            for i in 0..480 {
+                let l = (n*480+i+1).to_f32()/32768.0
+                let r = (24000-n*480+i).to_f32()/32768.0
+                block[2*i] = l
+                block[2*i+1] = r
+                delayed[n%3][2*i] = if c.average { (l+r)*0.5 } else { l }
+                delayed[n%3][2*i+1] = if c.average { (l+r)*0.5 } else { r }
+            }
+            let levels = p.process(mut block,true)
+            assert levels.before == meter(old)
+            assert levels.after == meter(block)
+            for i in 0..480 {
+                let mono = (old[2*i]+old[2*i+1])*0.5
+                assert block[2*i] == (if c.average { mono } else { old[2*i] })
+                assert block[2*i+1] == (if c.average { mono } else { old[2*i+1] })
+            }
+            if n >= 9 && n < 15 { assert p.linked }
+        }
+        assert !p.reconfigure(Controls { method: .RnNoise })
+        assert p.controls == c && std.perf.heap_allocs() == start
+    }
+}
+
+test "swapping inputs preserves mono after independent histories and restores stereo" {
+    provide { Kernels } {
+        let methods: [Method; 4] = [.Off,.DeepFilterNet3,.RnNoise,.WebRtc]
+        for method in methods {
+            let c = Controls { method, limit_db: 12, tone: Tone { low_cut_hz: 100 } }
+            let a = Processor.new(c)
+            let b = Processor.new(c)
+            let start = std.perf.heap_allocs()
+            for n in 0..72 {
+                c.average = (n >= 20 && n < 38) || (n >= 45 && n < 58)
+                if n == 20 { c.tone.low_cut_hz = 70 }
+                assert a.reconfigure(c) && b.reconfigure(c)
+                let x = [0.0f32; 960]
+                let y = [0.0f32; 960]
+                for i in 0..480 {
+                    let t = (480*n+i).to_f32()
+                    let l = if n < 20 { 0.0f32 } else { (t*0.055).sin()*0.12 }
+                    let r = (t*0.081).sin()*0.37
+                    x[2*i] = l; x[2*i+1] = r
+                    y[2*i] = r; y[2*i+1] = l
+                }
+                let _ = a.process(mut x,true)
+                let _ = b.process(mut y,false)
+                for i in 0..480 {
+                    assert x[2*i] == y[2*i+1] && x[2*i+1] == y[2*i]
+                    if c.average { assert x[2*i] == x[2*i+1] }
+                }
+                if n == 37 || n == 57 { assert a.linked && b.linked }
+                if n == 71 && !(method is .Off) { assert !a.linked && !b.linked }
+            }
+            assert std.perf.heap_allocs() == start
+        }
+    }
+}
+
 test "delayed meters resume with the right input even when gain changes unobserved" {
     provide { Kernels } {
         let methods: [Method; 4] = [.Off,.DeepFilterNet3,.RnNoise,.WebRtc]

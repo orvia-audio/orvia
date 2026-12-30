@@ -71,6 +71,25 @@ pub fn Dynamics.new(tone: Tone) -> Dynamics {
     Dynamics { controls: t, filter: HighPass.new(t.low_cut_hz), gain: t.gain_percent.to_f32() / 100.0 }
 }
 
+// The high pass is linear. Fold its two histories just like the samples,
+// and seed both sides from the active pole when returning to stereo.
+fn HighPass.channels(mut h: HighPass, mono: bool) {
+    if mono {
+        h.left.z1 = (h.left.z1+h.right.z1)*0.5
+        h.left.z2 = (h.left.z2+h.right.z2)*0.5
+    }
+    h.right = h.left
+}
+
+fn Dynamics.channels(mut d: Dynamics, mono: bool) {
+    d.filter.channels(mono)
+    if d.previous is .Some(previous) {
+        let old = previous
+        old.channels(mono)
+        d.previous = .Some(old)
+    }
+}
+
 pub fn Dynamics.configure(mut d: Dynamics, tone: Tone) {
     let t = tone.bounded()
     if t.low_cut_hz != d.controls.low_cut_hz {

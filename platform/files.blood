@@ -77,7 +77,6 @@ pub fn status(dir: str) -> Option<Status> needs { std.sys.Fs } {
     if text == "" { return .None }
     let s = try { std.json.decode<Status>(text)? } catch { std.json.Bad { .. } => return .None }
     if s.signal.peaks.len() > 200 { return .None }
-    for point in s.signal.peaks { if point.len() != 2 { return .None } }
     if s.spectrum is .Some(spec) { if spec.bands.len() != 72 { return .None } }
     .Some(move s)
 }

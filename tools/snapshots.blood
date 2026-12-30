@@ -233,21 +233,9 @@ fn snapshots(rest: [str]) needs {
     compile(["linux-snapshots"])?
     let dir = scratch(std.sys.temp_dir())?
     defer discard_tree(dir)
-    // Openbox advertises _NET_SUPPORTING_WM_CHECK before it can manage
-    // clients. A MapRequest in that interval can leave the first window
-    // unmapped indefinitely. Wait for the post-startup command on this X server.
-    let id = std.sys.Process.pid()
-    let mark = "xprop -root -f _ORVIA_WM_READY 32c -set _ORVIA_WM_READY $id"
-    let manager = Environment.current().start(["openbox","--sm-disable","--startup",mark])?
+    let manager = Environment.current().openbox()?
     defer manager.abort()
-    let result = try {
-        let deadline = Deadline.after(10)
-        while std.text.trim(capture(command(["xprop","-root","-notype","_ORVIA_WM_READY"]))?) != "_ORVIA_WM_READY = $id" {
-            running(mut manager,"Openbox")?
-            deadline.again("Openbox did not finish starting")?
-        }
-        render_scenes(dir,args.has("--update"))?
-    }
+    let result = try render_scenes(dir,args.has("--update"))
     terminate(mut manager)?
     if result is .Err(e) { fail e }
 }

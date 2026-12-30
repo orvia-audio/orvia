@@ -23,14 +23,14 @@ fn decibels(x: f32) -> u8 {
 }
 
 fn History.signal(h: History, now: u64) -> desktop.Signal {
-    let peaks = Vec.with_capacity<Vec<u8>>(h.count)
+    let peaks = Vec.with_capacity<desktop.Peak>(h.count)
     let before = 0.0f32
     let after = 0.0f32
     for i in 0..h.count {
         let point = h.points[(h.next+200-h.count+i)%200]
         if now > point.time+2000000000 { continue }
         let levels = point.levels
-        peaks.push([decibels(levels.before.peak),decibels(levels.after.peak)])
+        peaks.push(desktop.Peak { before: decibels(levels.before.peak), after: decibels(levels.after.peak) })
         if h.count-i <= 50 {
             before += levels.before.power
             after += levels.after.power
@@ -77,30 +77,44 @@ fn Exchange.accept(mut e: Exchange, request: Request, samples: [f32], levels: mi
 }
 
 struct Snapshot {
-    history: History
-    applied: bool
+    history: History = History {}
+    applied: bool = false
     window: Vec<f32> = []
+    ready: bool = false
     start: u64 = 0
 }
 
-fn Exchange.snapshot(mut e: Exchange, next: Request) -> Snapshot {
-    let result = Snapshot { history: e.history, applied: e.applied == Option.Some(next.controls) }
+fn Snapshot.refresh(mut snapshot: Snapshot, bus: std.sync.Shared<std.sync.Mutex<Exchange>>, next: Request) {
+    // Prepare the next 64 KiB window before asking the worker for its
+    // completed one. Reuse both buffers until the observer goes away.
+    if next.spectrum && snapshot.window.len() == 0 {
+        snapshot.window = Vec.filled(mix.WINDOW*2,0.0)
+    }
+    if !next.spectrum { snapshot.window = [] }
+    bus.with_mutex { mut e => e.snapshot(next,mut snapshot) }
+    // On hide we also take the worker buffer and free it outside the lock.
+    if !next.spectrum { snapshot.window = [] }
+}
+
+fn Exchange.snapshot(mut e: Exchange, next: Request, mut result: Snapshot) {
+    result.applied = e.applied == Option.Some(next.controls)
+    if next.meters { result.history = e.history }
+    else {
+        result.history.high = e.history.high
+        result.history.count = 0
+        e.history.next = 0
+        e.history.count = 0
+    }
     e.request = next
     e.history.high = 0.0
-    if !next.meters { e.history = History {} }
-    if !next.spectrum {
-        e.samples = []
+    result.ready = next.spectrum && e.filled == mix.WINDOW*2
+    if !next.spectrum || result.ready || e.samples.len() == 0 {
+        result.start = e.start
+        let previous = move e.samples
+        e.samples = move result.window
+        result.window = move previous
         e.filled = 0
-    } else {
-        if e.filled == mix.WINDOW*2 {
-            result.start = e.start
-            result.window = move e.samples
-            e.samples = []
-            e.filled = 0
-        }
-        if e.samples.len() == 0 { e.samples = Vec.filled(mix.WINDOW*2,0.0) }
     }
-    result
 }
 
 fn process(move args: (Pair,std.sync.Shared<std.sync.Mutex<Exchange>>)) needs { desktop.Audio, mix.Kernels } {
@@ -116,8 +130,7 @@ fn process(move args: (Pair,std.sync.Shared<std.sync.Mutex<Exchange>>)) needs { 
     defer desktop.Audio.worker(input,output,0)
     loop {
         let n = desktop.Audio.pull(input,mut block,1)
-        // A snapshot may be allocating a new spectrum buffer. Don't make
-        // the audio thread wait for it to finish before processing a block.
+        // Process the block even when the supervisor is collecting a snapshot.
         let next = shared.try_with_mutex { mut e => e.request }
         request = next ?? request
         if request.stop { break }
@@ -138,14 +151,16 @@ fn process(move args: (Pair,std.sync.Shared<std.sync.Mutex<Exchange>>)) needs { 
 test "a missed observation restarts only the incomplete spectrum window" {
     let request = Request { controls: mix.Controls {}, spectrum: true }
     let e = Exchange { request }
-    let _ = e.snapshot(request)
+    let snap = Snapshot { window: Vec.filled(mix.WINDOW*2,0.0) }
+    e.snapshot(request,mut snap)
     e.accept(request,[0.5f32; 960],mix.Levels {},10)
     e.accept(request,[0.25f32; 960],mix.Levels {},30,false)
     assert e.start == 30 && e.filled == 960 && e.samples[0] == 0.25
     for i in 0..17 { e.accept(request,[0.25f32; 960],mix.Levels {},40+i) }
     e.accept(request,[0.5f32; 960],mix.Levels {},90,false)
-    let snap = e.snapshot(request)
-    assert snap.start == 30 && snap.window.len() == mix.WINDOW*2
+    snap.window = Vec.filled(mix.WINDOW*2,0.0)
+    e.snapshot(request,mut snap)
+    assert snap.ready && snap.start == 30 && snap.window.len() == mix.WINDOW*2
     for v in snap.window { assert v == 0.25 }
 }
 
@@ -154,25 +169,49 @@ test "waveform retains two seconds, expires stale peaks and measures half a seco
     let l = mix.Levels { before: mix.Meter { peak: 1.0, power: 1.0 },
                          after: mix.Meter { peak: 0.5, power: 0.25 }, output: 0.7 }
     for i in 0..235 { h.add(if i < 185 { mix.Levels {} } else { l },i*10000000) }
+    let allocations = std.perf.heap_allocs()
     let signal = h.signal(2340000000)
+    assert std.perf.heap_allocs() == allocations+1
     assert signal.peaks.len() == 200
-    assert signal.peaks[199][0] == 60 && signal.peaks[199][1] == 54
+    assert signal.peaks[199].before == 60 && signal.peaks[199].after == 54
     assert ((signal.attenuation_db ?? 0.0)-6.0206).abs() < 0.001
     assert h.signal(4340000001).peaks.len() == 0
 }
 
-test "a spectrum request uses a contiguous window and hiding releases it" {
-    let request = Request { controls: mix.Controls {}, spectrum: true }
-    let e = Exchange { request }
-    let _ = e.snapshot(request)
+test "spectrum windows reuse storage, never replay a partial buffer and release on hide" {
+    let request = Request { controls: mix.Controls {}, spectrum: true, meters: true }
+    let bus = std.sync.Shared.new_mutex(Exchange { request })
+    defer std.sync.Shared.release_mutex(move bus)
+    let snap = Snapshot {}
+    snap.refresh(bus,request)
+    assert !snap.ready
+    let levels = mix.Levels { output: 0.5 }
     for i in 0..18 {
         let samples = [0.0f32; 960]
         for j in 0..960 { samples[j] = (i*960+j).to_f32() }
-        e.accept(request,samples,mix.Levels {},i)
+        bus.with_mutex { mut e => e.accept(request,samples,levels,i) }
     }
-    let snap = e.snapshot(request)
-    assert snap.window.len() == mix.WINDOW*2
+    snap.refresh(bus,request)
+    assert snap.ready && snap.window.len() == mix.WINDOW*2
     for i in 0..snap.window.len() { assert snap.window[i] == i.to_f32() }
-    let _ = e.snapshot(Request { controls: mix.Controls {} })
-    assert e.samples.len() == 0
+    assert snap.history.count == 18 && snap.history.high == 0.5
+    let start = std.perf.heap_allocs()
+    for n in 0..3 {
+        let samples = [0.25f32; 960]
+        for i in 0..17 {
+            bus.with_mutex { mut e => e.accept(request,samples,levels,n*20+i) }
+        }
+        snap.refresh(bus,request)
+        assert !snap.ready
+        bus.with_mutex { mut e => e.accept(request,samples,levels,n*20+17) }
+        snap.refresh(bus,request)
+        assert snap.ready && snap.start == n*20
+        for v in snap.window { assert v == 0.25 }
+    }
+    assert std.perf.heap_allocs() == start
+    snap.refresh(bus,Request { controls: mix.Controls {} })
+    assert !snap.ready && snap.window.len() == 0 && snap.history.count == 0
+    assert bus.with_mutex { mut e => e.samples.len() == 0 && e.filled == 0 }
+    snap.refresh(bus,request)
+    assert !snap.ready && snap.history.count == 0 && snap.history.high == 0.0
 }

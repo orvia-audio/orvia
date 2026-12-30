@@ -107,3 +107,11 @@ test "independent low cut removes DC and settles on silence" {
     }
     assert d.filter.left == Pole {}
 }
+
+test "both halves of the denoiser window match the full analysis formula" {
+    let win = window960()
+    for i in 0..960 {
+        let s = (0.5*f64.PI*(i.to_f64()+0.5)/480.0).sin()
+        assert win[i].to_bits() == (0.5*f64.PI*s*s).sin().to_f32().to_bits()
+    }
+}

@@ -213,9 +213,8 @@ fn bench_route(rest: [str]) needs {
     defer servers.stop()
     let _ = g.microphone(false)?
     if args.has("--mixer") {
-        let wm = g.env.start(["openbox","--sm-disable"])?
+        let wm = g.env.openbox()?
         defer stop_child(move wm)
-        g.wait_for(["xprop","-root","_NET_SUPPORTING_WM_CHECK"],"window id #","No window manager")?
         route_rounds(g,args,methods,rounds)?
     } else { route_rounds(g,args,methods,rounds)? }
 }

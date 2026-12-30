@@ -101,8 +101,8 @@ fn Panel.redraw(s: Panel, a: desktop.Status, b: desktop.Status) -> bool {
         if a.peak > 0.00001 && (200.0*a.peak.log10()).round() != (200.0*b.peak.log10()).round() { return true }
     }
     for i in 0..a.signal.peaks.len() {
-        if a.signal.peaks[i][0] != b.signal.peaks[i][0] ||
-           (filter && a.signal.peaks[i][1] != b.signal.peaks[i][1]) { return true }
+        if a.signal.peaks[i].before != b.signal.peaks[i].before ||
+           (filter && a.signal.peaks[i].after != b.signal.peaks[i].after) { return true }
     }
     false
 }
@@ -167,17 +167,17 @@ test "a stale or malformed update cannot hide a fresh report or leave a dead eng
 test "suppress repaints for meter jitter and an unused after channel" {
     let s = Panel { dir: "" }
     let a = desktop.Status { observed: desktop.Stamp {}, message: "Streaming", peak: 0.125 }
-    a.signal.peaks.push([10,20])
+    a.signal.peaks.push(desktop.Peak { before: 10, after: 20 })
     a.signal.attenuation_db = .Some(6.0)
     s.status = .Some(a.clone())
     let b = a.clone()
     b.peak = 0.12501
     b.signal.attenuation_db = .Some(6.01)
     assert !s.redraw(a,b)
-    b.signal.peaks[0][1] = 0
+    b.signal.peaks[0].after = 0
     assert s.redraw(a,b)
     s.prefs.suppress_noise = false
     assert !s.redraw(a,b)
-    b.signal.peaks[0][0] = 11
+    b.signal.peaks[0].before = 11
     assert s.redraw(a,b)
 }

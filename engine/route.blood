@@ -123,7 +123,7 @@ fn Observation.update(mut o: Observation, snapshot: Snapshot, requested: bool, n
         o.analyzer = .None
         return
     }
-    if snapshot.window.len() != 0 && now <= snapshot.start+650000000 {
+    if snapshot.ready && now <= snapshot.start+650000000 {
         let active = false
         for v in snapshot.window { if v != 0.0 { active = true; break } }
         if active {
@@ -134,4 +134,25 @@ fn Observation.update(mut o: Observation, snapshot: Snapshot, requested: bool, n
         o.start = snapshot.start
     }
     if now > o.start+650000000 { o.latest = .None }
+}
+
+test "a spare spectrum buffer is not a new observation" {
+    let view = Observation {}
+    let snap = Snapshot { window: Vec.filled(mix.WINDOW*2,0.0), start: 1000 }
+    view.update(snap,true,2000)
+    assert view.latest is .None
+    snap.ready = true
+    view.update(snap,true,3000)
+    assert view.latest is .Some(_)
+    snap.ready = false
+    snap.start = 100000000
+    view.update(snap,true,650001000)
+    assert view.latest is .Some(_)
+    view.update(snap,true,650001001)
+    assert view.latest is .None
+    snap.ready = true
+    view.update(snap,true,650001002)
+    assert view.latest is .Some(_)
+    view.update(snap,false,650001003)
+    assert view.latest is .None && view.analyzer is .None
 }

@@ -94,12 +94,31 @@ fn parallel(commands: Vec<std.sys.Command>) needs {
     }
 }
 
-struct LinkPlan { entry: str, arch: str, target: str, fallback: bool = false }
+struct LinkPlan {
+    entry: str, arch: str, target: str
+    dest: str, fallback: bool = false, extra_fallback: str = ""
+}
 
-fn link_units(plan: LinkPlan, ir: str, work: str, dest: str) needs {
+fn mac_wait(arch: str, object: str, fallback: bool) -> std.sys.Command {
+    let cmd = command(["clang","--target=$arch-apple-macosx13.0","-O3","-std=c23","-Werror=unguarded-availability-new"])
+    if fallback { std.sys.arg(mut cmd,"-DORVIA_TEST_WAIT") }
+    add(mut cmd,["-c","installer/macos/wait.c","-o",object.clone()])
+    move cmd
+}
+
+fn binary_link(base: std.sys.Command, dest: str, wait: str) -> std.sys.Command {
+    let link = base.clone()
+    if wait != "" { std.sys.arg(mut link,wait) }
+    add(mut link,["-o",dest.clone()])
+    link.stdout = .Inherit
+    link.stderr = .Inherit
+    move link
+}
+
+fn link_units(plan: LinkPlan, ir: str, work: str) needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
-    let LinkPlan { entry, arch, target, fallback } = plan
+    let LinkPlan { entry, arch, target, dest, fallback, extra_fallback } = plan
     let linux = arch == "linux"
     let cc = if linux { std.sys.Env.var("BLOOD_CC") ?? "clang-20" } else { "clang" }
     let units = manifest(read("$ir/MANIFEST.txt")?,entry,target)?
@@ -137,11 +156,11 @@ fn link_units(plan: LinkPlan, ir: str, work: str, dest: str) needs {
         add(mut link,["-lpulse","-lcurl","-lwayland-client","-lxkbcommon","-lxcb","-lxcb-randr",
             "-lwgpu_native","-lharfbuzz","-lfontconfig","-lfreetype","-pthread","-lm","-ldl"])
     } else {
-        let cmd = command(["clang","--target=$arch-apple-macosx13.0","-O3","-std=c23","-Werror=unguarded-availability-new"])
-        if fallback { std.sys.arg(mut cmd,"-DORVIA_TEST_WAIT") }
-        add(mut cmd,["-c","installer/macos/wait.c","-o","$work/wait.o"])
-        commands.push(move cmd)
-        add(mut link,["$work/wait.o","-Wl,-dead_strip","-lm"])
+        // Both executables use these exact objects. Only the wait shim has
+        // a test-only define. Keep it out of the release link command.
+        commands.push(mac_wait(arch,"$work/wait.o",fallback))
+        if extra_fallback != "" { commands.push(mac_wait(arch,"$work/test-wait.o",true)) }
+        add(mut link,["-Wl,-dead_strip","-lm"])
         let frameworks = "AppKit AudioToolbox CoreAudio CoreFoundation CoreServices"
         if entry == "orvia.main" {
             std.sys.arg(mut link,"-lcurl")
@@ -150,38 +169,42 @@ fn link_units(plan: LinkPlan, ir: str, work: str, dest: str) needs {
         for name in std.text.split_whitespace(frameworks) { add(mut link,["-framework",name.clone()]) }
     }
     parallel(commands)?
-    add(mut link,["-o",dest.clone()])
-    link.stdout = .Inherit
-    link.stderr = .Inherit
-    let _ = capture(link)?
+    let wait = if linux { "" } else { "$work/wait.o" }
+    let _ = capture(binary_link(link,dest,wait))?
+    if extra_fallback != "" {
+        let _ = capture(binary_link(link,extra_fallback,"$work/test-wait.o"))?
+    }
 }
 
 fn compile(rest: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = Args.parse(rest,["--emit-ir","--from-ir","--test-fallback"],[])?
-    args.count(1,"compile arm64|x86_64|linux|linux-snapshots [--test-fallback] [--emit-ir|--from-ir]")?
+    let args = Args.parse(rest,["--emit-ir","--from-ir","--test-fallback","--with-test-fallback"],[])?
+    args.count(1,"compile arm64|x86_64|linux|linux-snapshots [--test-fallback|--with-test-fallback] [--emit-ir|--from-ir]")?
     let arch = args.positional[0]
     let emit = args.has("--emit-ir")
     let staged = args.has("--from-ir")
     let fallback = args.has("--test-fallback")
+    let both = args.has("--with-test-fallback")
+    if both && fallback { fail problem("Choose one fallback build mode") }
     let work = scratch("target")?
     defer discard_tree(work)
     if arch == "linux" || arch == "linux-snapshots" {
-        if emit || staged || fallback { fail problem("Staging and fallback testing require a macOS target") }
+        if emit || staged || fallback || both { fail problem("Staging and fallback testing require a macOS target") }
         let snapshots = arch == "linux-snapshots"
         let entry = if snapshots { "orvia.snapshots.main" } else { "orvia.main" }
         let dest = if snapshots { "target/orvia-snapshot" } else { "target/release/orvia" }
         std.sys.Fs.make_dir_all("target/release")?
         run(["blood","--frozen","build",entry.clone(),"--emit","ir","-o","$work/ir"])?
-        let plan = LinkPlan { entry, arch: "linux", target: "x86_64-unknown-linux-gnu" }
-        link_units(plan,"$work/ir",work,dest)?
+        let plan = LinkPlan { entry, arch: "linux", target: "x86_64-unknown-linux-gnu", dest }
+        link_units(plan,"$work/ir",work)?
         return
     }
     if arch != "arm64" && arch != "x86_64" { fail problem("Unsupported target '$arch'") }
-    if emit && (staged || fallback) { fail problem("Cannot select link options when staging IR") }
+    if emit && (staged || fallback || both) { fail problem("Cannot select link options when staging IR") }
     let target = if arch == "arm64" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
     let dest = if fallback { "target/fallback/$arch" } else { "target/release/$arch" }
     let parent = if emit || staged { "target/apple-ir/$arch" } else { work.clone() }
     std.sys.Fs.make_dir_all(dest)?
+    if both { std.sys.Fs.make_dir_all("target/fallback/$arch")? }
     std.sys.Fs.make_dir_all(parent)?
     for binary in ["orvia-engine","orvia"] {
         let entry = if binary == "orvia-engine" { "engine.main" } else { "orvia.main" }
@@ -190,8 +213,12 @@ fn compile(rest: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
             run(["blood","--frozen","build",entry.clone(),"--target",target.clone(),"--emit","ir","-o",ir.clone()])?
         }
         if !emit {
-            let plan = LinkPlan { entry: entry.clone(), arch: arch.clone(), target: target.clone(), fallback }
-            link_units(plan,ir,work,"$dest/$binary")?
+            let plan = LinkPlan {
+                entry: entry.clone(), arch: arch.clone(), target: target.clone()
+                dest: "$dest/$binary", fallback
+                extra_fallback: if both { "target/fallback/$arch/$binary" } else { "" }
+            }
+            link_units(plan,ir,work)?
         }
     }
 }
@@ -203,4 +230,23 @@ test "IR staging rejects foreign targets, unknown imports and incomplete manifes
     assert (try manifest("","engine.main","aarch64-apple-darwin")) is .Err(_)
     assert patches_for_macos13("declare @os_sync_wait_on_address(")? == "declare @orvia_sync_wait_on_address("
     assert (try patches_for_macos13("@os_sync_unknown(")) is .Err(_)
+}
+
+test "only the forced macOS fallback compiles with ORVIA_TEST_WAIT" {
+    let release = mac_wait("x86_64","normal.o",false)
+    let forced = mac_wait("x86_64","test.o",true)
+    assert !one_of("-DORVIA_TEST_WAIT",release.args.view_of())
+    assert one_of("-DORVIA_TEST_WAIT",forced.args.view_of())
+    assert one_of("normal.o",release.args.view_of()) && !one_of("test.o",release.args.view_of())
+    assert one_of("test.o",forced.args.view_of()) && !one_of("normal.o",forced.args.view_of())
+}
+
+test "a second link keeps test and production objects and destinations separate" {
+    let common = command(["clang","one.o","two.o"])
+    let normal = binary_link(common,"release/app","normal.o")
+    let forced = binary_link(common,"fallback/app","test.o")
+    assert common.args.len() == 2
+    assert normal.args == ["one.o","two.o","normal.o","-o","release/app"]
+    assert forced.args == ["one.o","two.o","test.o","-o","fallback/app"]
+    assert binary_link(common,"linux/app","").args == ["one.o","two.o","-o","linux/app"]
 }

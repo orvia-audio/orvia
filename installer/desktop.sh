@@ -10,8 +10,8 @@ export BLOOD_CPU=generic
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64|Darwin-x86_64)
         arch=${1:-$(uname -m)}
-        if [[ $# -gt 2 || ($# -eq 2 && ${2:-} != --from-ir) ]]; then
-            echo "Usage: $0 [arm64|x86_64] [--from-ir]" >&2
+        if [[ $# -gt 3 || ($# -ge 2 && ${2:-} != --from-ir) || ($# -eq 3 && ${3:-} != --with-test-fallback) ]]; then
+            echo "Usage: $0 [arm64|x86_64] [--from-ir [--with-test-fallback]]" >&2
             exit 1
         fi
         case "$arch" in
@@ -20,7 +20,7 @@ case "$(uname -s)-$(uname -m)" in
             *) echo "Unsupported Mac target: $arch" >&2; exit 1 ;;
         esac
         if [[ ${2:-} == --from-ir ]]; then
-            target/orvia-tools compile "$arch" --from-ir
+            target/orvia-tools compile "$arch" "${@:2}"
         else
             target/orvia-tools prepare
             target/orvia-tools compile "$arch"

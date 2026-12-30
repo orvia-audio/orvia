@@ -94,6 +94,8 @@ bash installer/desktop.sh arm64 --from-ir
 bash installer/macos/test-package.sh dist/*-x86_64.dmg
 ```
 
+For the Intel CI build, `bash installer/desktop.sh x86_64 --from-ir --with-test-fallback` also links a copy of each program under `target/fallback/x86_64/`. Both links use the same newly compiled application objects. Only the extra link uses the copy of `wait.c` built with `ORVIA_TEST_WAIT`. CI checks the imported symbols in both binaries and launches the fallback. The disk image still uses only `target/release/x86_64/`. The standalone `compile --test-fallback` option continues to build only the test versions.
+
 ## Ubuntu 24.04 amd64
 
 Install the packages listed in the Linux job of the [desktop workflow](../.github/workflows/desktop.yml). The GPU package needs headers in a system include directory. Use a clean build environment or check for conflicting WebGPU headers before installing them. The binary links the pinned library from the workspace. Use `installer/desktop.sh` for the desktop build. [The Blood linker driver](../tools/compile.blood) replaces the half-float unpack function in a temporary copy of the UI shader so software Vulkan devices without that operation can render the mixer.

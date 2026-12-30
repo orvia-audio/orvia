@@ -1,0 +1,212 @@
+namespace engine
+
+// The invisible window's class name is ASCII. All strings displayed to the
+// user cross the Unicode APIs, including the Japanese context menu.
+@repr(C)
+struct WindowClass {
+    style: u32 = 0
+    callback: std.ffi.CFn<u64>
+    class_bytes: i32 = 0
+    window_bytes: i32 = 32
+    instance: u64
+    icon: u64 = 0
+    cursor: u64 = 0
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+}
+
+@repr(C) @derive(Copy)
+struct CursorPoint { x: i32 = 0, y: i32 = 0 }
+
+@repr(C) @derive(Copy)
+struct Message {
+    window: u64 = 0
+    kind: u32 = 0
+    wp: u64 = 0
+    lp: u64 = 0
+    time: u32 = 0
+    position: CursorPoint = CursorPoint {}
+    reserved: u32 = 0
+}
+
+@repr(C)
+struct NotifyIcon {
+    size: u32
+    window: u64
+    id: u32 = 1
+    flags: u32 = 0x87 // NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
+    callback: u32 = ICON_MESSAGE
+    icon: u64 = 0
+    tip: [u16;128] = [0;128]
+    state: u32 = 0
+    mask: u32 = 0
+    info: [u16;256] = [0;256]
+    version: u32 = 0
+    title: [u16;64] = [0;64]
+    info_flags: u32 = 0
+    guid: [u32;4] = [0;4]
+    balloon: u64 = 0
+}
+
+@target(os: "windows")
+extern service Taskbar {
+    @c_symbol("orvia_tray_window_event")
+    fn callback() -> std.ffi.CFn<u64>
+    fn instance(name: u64) -> u64 = "GetModuleHandleW"
+    fn register(class_info: WindowClass) -> u16 = "RegisterClassA"
+    fn last_error() -> u32 = "GetLastError"
+    fn message(name: std.ffi.CStr) -> u32 = "RegisterWindowMessageA"
+    fn create(ex: u32, name: std.ffi.CStr, title: std.ffi.CStr, style: u32, x: i32, y: i32,
+        width: i32, height: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExA"
+    fn icon(instance: u64, resource: u64) -> u64 = "LoadIconW"
+    fn notify(op: u32, data: NotifyIcon) -> i32 = "Shell_NotifyIconW"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn get(window: u64, offset: i32) -> u64 = "GetWindowLongPtrA"
+    fn set(window: u64, offset: i32, value: u64) -> u64 = "SetWindowLongPtrA"
+    fn popup() -> u64 = "CreatePopupMenu"
+    fn append(menu: u64, flags: u32, id: u64, @ptr label: [u16]) -> i32 = "AppendMenuW"
+    fn cursor(mut point: CursorPoint) -> i32 = "GetCursorPos"
+    fn foreground(window: u64) -> i32 = "SetForegroundWindow"
+    fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, rect: u64) -> u32 = "TrackPopupMenu"
+    fn post(window: u64, kind: u32, wp: u64, lp: u64) -> i32 = "PostMessageA"
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn fallback(window: u64, kind: u32, wp: u64, lp: u64) -> i64 = "DefWindowProcA"
+    fn wait(count: u32, handles: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn peek(mut msg: Message, window: u64, first: u32, last: u32, flags: u32) -> i32 = "PeekMessageA"
+    fn translate(msg: Message) -> i32 = "TranslateMessage"
+    fn dispatch(msg: Message) -> i64 = "DispatchMessageA"
+    fn destroy(window: u64) -> i32 = "DestroyWindow"
+}
+
+priv const ICON_MESSAGE: u32 = 0x8001 // WM_APP + 1
+// Four pointer-sized slots owned by our window, valid even in nested menu callbacks.
+priv const ACTION: i32 = 0
+priv const JAPANESE: i32 = 8
+priv const TASKBAR_CREATED: i32 = 16
+priv const RETRY: i32 = 24
+
+fn install_icon(window: u64) needs { Taskbar } {
+    let data = NotifyIcon { size: std.mem.size_of<NotifyIcon>().to_u32(), window }
+    data.icon = Taskbar.icon(Taskbar.instance(0),1)
+    if data.icon == 0 { data.icon = Taskbar.icon(0,32512) } // IDI_APPLICATION
+    let name: [u8] = "Orvia"
+    for i in 0..name.len() { data.tip[i] = name[i].to_u16() }
+    if Taskbar.notify(0,data) != 0 {
+        data.version = 4
+        let _ = Taskbar.notify(4,data) // NIM_SETVERSION
+        let _ = Taskbar.set(window,RETRY,0)
+    } else {
+        let _ = Taskbar.set(window,RETRY,Taskbar.ticks()+10000)
+    }
+}
+
+fn popup(window: u64) needs { Taskbar } {
+    let menu = Taskbar.popup()
+    if menu == 0 { return }
+    defer { let _ = Taskbar.destroy_menu(menu) }
+    let ja = Taskbar.get(window,JAPANESE) != 0
+    for id in 1..3 {
+        let label = std.utf16.utf8_to_utf16(tray_label(id.to_u32(),ja))
+        label.push(0)
+        let _ = Taskbar.append(menu,0,id,label)
+    }
+    let point = CursorPoint {}
+    if Taskbar.cursor(mut point) == 0 { return }
+    let _ = Taskbar.foreground(window)
+    let action = Taskbar.track(menu,0x102,point.x,point.y,0,window,0) // TPM_RETURNCMD | TPM_RIGHTBUTTON
+    if action != 0 { let _ = Taskbar.set(window,ACTION,action.to_u64()) }
+    let _ = Taskbar.post(window,0,0,0)
+}
+
+@target(os: "windows")
+@c_fn("orvia_tray_window_event")
+fn tray_window_event(window: u64, kind: u32, wp: u64, lp: u64) -> i64 needs { Taskbar } {
+    if kind != 0 && kind.to_u64() == Taskbar.get(window,TASKBAR_CREATED) {
+        install_icon(window)
+        return 0
+    }
+    if kind == ICON_MESSAGE {
+        match lp & 65535 {
+            0x7b | 0x205 => popup(window) // context menu or right button up
+            0x400 | 0x401 | 0x203 => { let _ = Taskbar.set(window,ACTION,1) } // select, keyboard or double click
+            _ => ()
+        }
+        return 0
+    }
+    if kind == 0x16 && wp != 0 { // WM_ENDSESSION
+        let _ = Taskbar.set(window,ACTION,2)
+        return 0
+    }
+    Taskbar.fallback(window,kind,wp,lp)
+}
+
+fn tray_window() -> u64 needs { Taskbar } {
+    let instance = Taskbar.instance(0)
+    let cls = WindowClass { callback: Taskbar.callback(), instance, name: c"OrviaMenu".as_ptr() }
+    if Taskbar.register(cls) == 0 && Taskbar.last_error() != 1410 { return 0 } // ERROR_CLASS_ALREADY_EXISTS
+    let window = Taskbar.create(0x80,c"OrviaMenu",c"",0x80000000,0,0,0,0,0,0,instance,0)
+    if window != 0 {
+        let _ = Taskbar.set(window,TASKBAR_CREATED,Taskbar.message(c"TaskbarCreated").to_u64())
+        install_icon(window)
+    }
+    window
+}
+
+fn poll_windows(handle: std.cell.Cell<u64>, ja: u32, ms: u32) -> u32 needs { Taskbar } {
+    if handle.get() == 0 { handle.set(tray_window()) }
+    let window = handle.get()
+    if window != 0 {
+        if Taskbar.get(window,JAPANESE) != ja.to_u64() {
+            let _ = Taskbar.set(window,JAPANESE,ja.to_u64())
+        }
+        let retry = Taskbar.get(window,RETRY)
+        if retry != 0 && Taskbar.ticks() >= retry { install_icon(window) }
+    }
+    let wait = Taskbar.wait(0,0,ms,0x1cff,4) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+    // A timeout has no queued input to drain. A sent message may still
+    // have run the window procedure synchronously, so always check ACTION.
+    if wait != 0x102 { // WAIT_TIMEOUT
+        let msg = Message {}
+        let quit = false
+        while Taskbar.peek(mut msg,0,0,0,1) != 0 {
+            if msg.kind == 0x12 { quit = true } // WM_QUIT
+            let _ = Taskbar.translate(msg)
+            let _ = Taskbar.dispatch(msg)
+        }
+        if quit { return 2 }
+    }
+    if window == 0 { return 0 }
+    let action = Taskbar.get(window,ACTION)
+    if action != 0 { let _ = Taskbar.set(window,ACTION,0) }
+    action.to_u32()
+}
+
+fn close_windows(window: u64) needs { Taskbar } {
+    if window == 0 { return }
+    let data = NotifyIcon { size: std.mem.size_of<NotifyIcon>().to_u32(), window }
+    let _ = Taskbar.notify(2,data) // NIM_DELETE
+    let _ = Taskbar.destroy(window)
+}
+
+test "Windows tray messages follow the 64-bit SDK layout and dispatch actions once" {
+    assert std.mem.size_of<NotifyIcon>() == 976
+    assert std.mem.size_of<Message>() == 48
+    assert std.mem.size_of<WindowClass>() == 72
+    if std.os.target() is .Windows {
+        provide { Taskbar } {
+            let window = tray_window()
+            assert window != 0
+            defer { close_windows(window) }
+            let handle = std.cell.Cell.new(window)
+            assert Taskbar.post(window,ICON_MESSAGE,0,0x401) != 0
+            assert poll_windows(handle,1,500) == 1
+            assert Taskbar.get(window,JAPANESE) == 1
+            assert poll_windows(handle,0,1) == 0
+            assert Taskbar.get(window,JAPANESE) == 0
+            assert Taskbar.post(window,0x16,1,0) != 0
+            assert poll_windows(handle,0,500) == 2
+            assert poll_windows(handle,0,1) == 0
+        }
+    }
+}

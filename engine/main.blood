@@ -26,7 +26,9 @@ fn run() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, desktop.Audio, mix.Kernels, desktop.Shell, Tray } {
-        try { run()? } catch { std.sys.IoError { .. } => 1 }
+    provide { std.Unsafe, desktop.ShellApi, Taskbar, Bus, Cocoa } {
+        provide { std.sys.Host, std.sys.Threads.Live, desktop.Audio, mix.Kernels, desktop.NativeShell, SystemTray } {
+            try { run()? } catch { std.sys.IoError { .. } => 1 }
+        }
     }
 }

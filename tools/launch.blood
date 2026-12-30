@@ -82,9 +82,14 @@ fn restart_via_ui(p: Profile, version: str, pid: u32) needs {
     let windows = std.text.lines(matches)
     if windows.len() == 0 { fail problem("Missing the Orvia window") }
     let id = windows[0]
-    let _ = p.env.output(["xdotool","windowsize",id.clone(),"830","610","windowfocus",id.clone(),
-        "mousemove","--window",id.clone(),"70","575","click","1","sleep",".4",
-        "mousemove","--window",id.clone(),"750","430","click","1"],6)?
+    // The window can be mapped before it starts handling input. Wait for
+    // its page-specific observer before each click, including the switch to
+    // Preferences, so slow software rendering cannot merge the two actions.
+    let _ = p.env.output(["xdotool","windowsize",id.clone(),"830","610","windowfocus","--sync",id.clone()],6)?
+    wait_file("${p.dir}/observe-window-waveform",true,"The mixer did not display the waveform page")?
+    let _ = p.env.output(["xdotool","mousemove","--window",id.clone(),"70","575","click","1"],6)?
+    wait_file("${p.dir}/observe-window-summary",true,"Preferences did not open")?
+    let _ = p.env.output(["xdotool","mousemove","--window",id.clone(),"750","430","click","1"],6)?
     let deadline = Deadline.after(25)
     loop {
         let now = p.pid()

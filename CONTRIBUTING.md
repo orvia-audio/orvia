@@ -33,6 +33,10 @@ A mismatch saves the actual image, the previous image and a highlighted diff und
 
 Two Ubuntu hosts with Mesa 25.2.8 consistently produced slightly different rounding at blended edges. The [reviewed pairs](tests/ui/rounding.sha256) pin the SHA-256 of the baseline RGB bytes followed by the alternative RGB bytes and list the image path. An unrecognized one-level change still fails. Remove the corresponding line when replacing a PNG. Only add a new pair after inspecting the highlighted pixels and reproducing the same result on a second run.
 
+## Build checks
+
+Open a pull request for automatic Windows, macOS and Linux builds. Subsequent pushes to the pull request run the checks against its updated merge result. To check a branch before opening a pull request, run **Windows** and **macOS and Linux** from the Actions tab. Pushes to `main` and tags still run both workflows. Existing path filters apply to branch and pull request changes.
+
 ## Workflow dependencies
 
 After editing an action reference, run `gh actions-lock` and commit the generated lockfile with the workflow. Run `gh actions-lock --verify` to check the pins.

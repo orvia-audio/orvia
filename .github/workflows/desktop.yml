@@ -1,6 +1,8 @@
 name: macOS and Linux
 on:
   push:
+    branches: [main]
+    tags: ["**"]
     paths-ignore:
       - "site/**"
       - "docs/samples/**"
@@ -127,12 +129,18 @@ jobs:
         run: |
           mkdir -p target
           tar -xzf apple-ir.tar.gz -C target
-          for triple in aarch64 x86_64; do
-            arch=$triple
-            if [[ $triple == aarch64 ]]; then arch=arm64; fi
-            clang --target="$arch-apple-macosx14.4" -O2 -ffp-contract=off -Wno-override-module \
-              target/apple-ir/tooling-"$triple"/*.ll -Wl,-dead_strip -o "target/tools-$arch"
-          done
+          link_tools() {
+            clang --target="$1-apple-macosx14.4" -O2 -ffp-contract=off -Wno-override-module \
+              target/apple-ir/tooling-"$2"/*.ll -Wl,-dead_strip -o "target/tools-$1"
+          }
+          link_tools arm64 aarch64 &
+          arm=$!
+          link_tools x86_64 x86_64 &
+          intel=$!
+          failed=0
+          wait "$arm" || failed=1
+          wait "$intel" || failed=1
+          test "$failed" = 0
           lipo -create target/tools-arm64 target/tools-x86_64 -output target/orvia-tools
           lipo target/orvia-tools -verify_arch arm64 x86_64
           target/orvia-tools prepare
@@ -144,14 +152,22 @@ jobs:
         run: |
           clang -Wall -Werror -O2 -std=c23 -mmacosx-version-min=13.0 installer/macos/test-wait.c -o target/test-wait
           target/test-wait
-      - name: Link the Intel app with the macOS 13 fallback
-        run: target/orvia-tools compile x86_64 --from-ir --test-fallback
-      - name: Exercise the fallback with the Intel app
-        run: target/orvia-tools launch target/fallback/x86_64/orvia
-      - name: Package and verify both architectures
+      - name: Package both architectures and link the Intel fallback
         run: |
           bash installer/desktop.sh arm64 --from-ir
-          bash installer/desktop.sh x86_64 --from-ir
+          bash installer/desktop.sh x86_64 --from-ir --with-test-fallback
+      - name: Check wait imports and exercise the Intel fallback
+        run: |
+          for binary in orvia-engine orvia; do
+            nm -u "target/release/x86_64/$binary" > target/release-imports.txt
+            nm -u "target/fallback/x86_64/$binary" > target/fallback-imports.txt
+            grep -F '_os_sync_wait_on_address' target/release-imports.txt
+            if grep -F '_os_sync_wait_on_address' target/fallback-imports.txt; then
+              echo "The fallback still imports the macOS 14.4 wait API" >&2
+              exit 1
+            fi
+          done
+          target/orvia-tools launch target/fallback/x86_64/orvia
       - name: Build the same native probes for every route test
         run: |
           mkdir -p target/mac-probes
@@ -218,9 +234,11 @@ jobs:
       - *probes
       - name: Run the native Blood tests on Apple silicon
         run: |
-          node tools/bootstrap.mjs
-          target/orvia-tools prepare
+          node tools/bootstrap.mjs --compiler-only
           export PATH="$PWD/target/blood:$PATH"
+          blood pkg fetch
+          install -m755 target/mac-probes/orvia-tools target/orvia-tools
+          target/orvia-tools prepare
           blood --frozen test mix desktop engine orvia tooling --release --engine native
           target/orvia-tools compile arm64 --test-fallback
           target/orvia-tools launch target/fallback/arm64/orvia

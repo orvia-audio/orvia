@@ -1,14 +1,57 @@
 namespace desktop
 
-// OS operations that must be done by the owner of the native window.
-pub extern service Shell {
+// All desktop operations run on the thread that owns the window or tray.
+pub service Shell {
+    fn japanese() -> u32
+    fn visible(raise: u32) -> u32
+    fn launch(engine: u32) -> u32
+    fn reap()
+    fn open(path: [u8]) -> u32
+    fn legacy_engine() -> u32
+}
+
+@target(os: "macos")
+extern service Apple {
     fn japanese() -> u32 = "orvia_host_japanese"
     fn visible(raise: u32) -> u32 = "orvia_host_visible"
-    fn launch(engine: u32) -> u32 = "orvia_host_launch"
-    fn reap() = "orvia_host_reap"
-    fn open(path: [u8]) -> u32 = "orvia_host_open"
-    fn legacy_engine() -> u32 = "orvia_host_legacy_engine"
 }
+
+pub layer NativeShell: Shell needs { Win, Apple, Xcb, Posix, std.Unsafe } {
+    let children: std.cell.Cell<Children> = std.cell.Cell.new(Children {})
+    let window: std.cell.Cell<XWindow> = std.cell.Cell.new(XWindow {})
+    defer disconnect(window)
+
+    fn japanese() -> u32 {
+        match std.os.target() {
+            .Windows => windows_japanese()
+            .MacOs => Apple.japanese()
+            _ => linux_japanese()
+        }
+    }
+    fn visible(raise: u32) -> u32 {
+        match std.os.target() {
+            .Windows => windows_visible(raise)
+            .MacOs => Apple.visible(raise)
+            _ => linux_visible(window,raise)
+        }
+    }
+    fn launch(engine: u32) -> u32 {
+        if std.os.target() is .Windows { windows_launch(engine) }
+        else { unix_launch(children,engine) }
+    }
+    fn open(path: [u8]) -> u32 {
+        if std.os.target() is .Windows { windows_open(path) }
+        else { unix_open(children,path) }
+    }
+    fn reap() {
+        match std.os.target() { .Windows => (), _ => reap_children(children) }
+    }
+    fn legacy_engine() -> u32 {
+        if std.os.target() is .Windows { windows_legacy_engine() } else { 0 }
+    }
+}
+
+pub bundle ShellApi = { Win, Apple, Xcb, Posix }
 
 pub const RELEASES: str = "https://github.com/orvia-audio/orvia/releases/latest"
 

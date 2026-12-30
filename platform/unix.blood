@@ -1,0 +1,121 @@
+namespace desktop
+
+// Only the supervisor or mixer thread owns this table. Do not consume exit
+// statuses belonging to a subprocess started outside the desktop service.
+@derive(Copy)
+struct Children { pids: [i32;16] = [0;16] }
+
+@target(os: "linux", os: "macos")
+extern service Posix {
+    fn wait(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn init(mut actions: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    fn destroy(mut actions: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    fn attrs_init(mut attrs: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_init"
+    fn attrs_destroy(mut attrs: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_destroy"
+    fn spawn(mut pid: i32, path: std.ffi.CStr, actions: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs,
+        @ptr argv: [u64], env: u64) -> i32 = "posix_spawnp"
+    @target(os: "linux") fn close_from(mut actions: std.sys.SpawnActions, first: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
+    @target(os: "linux") fn executable(path: std.ffi.CStr, mut buf: [u8]) -> i64 = "readlink"
+    @target(os: "linux") fn symbol(handle: u64, name: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> = "dlsym"
+    @target(os: "macos") fn flags(mut attrs: std.sys.SpawnAttrs, bits: i16) -> i32 = "posix_spawnattr_setflags"
+    @target(os: "macos") fn environ() -> std.ffi.Ptr<u64> = "_NSGetEnviron"
+    @target(os: "macos") fn executable_path(@ptr mut buf: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+    @target(os: "macos") fn resolve(@ptr path: [u8], @ptr mut result: [u8]) -> u64 = "realpath"
+}
+
+fn reap_children(children: std.cell.Cell<Children>) needs { Posix } {
+    let state = children.get()
+    for i in 0..state.pids.len() {
+        let pid = state.pids[i]
+        if pid == 0 { continue }
+        let status = 0i32
+        let finished = try { Posix.wait(pid,mut status,std.sys.WNOHANG)? == pid } catch {
+            std.os.Errno { code } => code == std.os.ECHILD
+        }
+        if finished { state.pids[i] = 0 }
+    }
+    children.set(state)
+}
+
+fn start(children: std.cell.Cell<Children>, program: std.ffi.CStr, argument: u64) -> u32 needs { Posix, std.Unsafe } {
+    reap_children(children)
+    let state = children.get()
+    let slot = 0u64
+    while slot < state.pids.len() && state.pids[slot] != 0 { slot = slot+1 }
+    if slot == state.pids.len() { return 0 }
+    let attrs = std.sys.SpawnAttrs { words: [0;48] }
+    if Posix.attrs_init(mut attrs) != 0 { return 0 }
+    defer { let _ = Posix.attrs_destroy(mut attrs) }
+    let actions = std.sys.SpawnActions { words: [0;12] }
+    if Posix.init(mut actions) != 0 { return 0 }
+    defer { let _ = Posix.destroy(mut actions) }
+
+    // Preserve the parent's native environment, including non-UTF-8 entries,
+    // while keeping open files and audio devices out of the child.
+    let env = if std.os.target() is .MacOs {
+        if Posix.flags(mut attrs,0x4000) != 0 { return 0 } // POSIX_SPAWN_CLOEXEC_DEFAULT
+        Posix.environ().read()
+    } else {
+        if Posix.close_from(mut actions,3) != 0 { return 0 }
+        let .Some(ptr) = Posix.symbol(0,c"environ") else { return 0 }
+        ptr.read()
+    }
+    let argv = [program.as_ptr(),argument,0u64]
+    let pid = 0i32
+    if env == 0 || Posix.spawn(mut pid,program,actions,attrs,argv,env) != 0 { return 0 }
+    state.pids[slot] = pid
+    children.set(state)
+    1
+}
+
+fn sibling_name(mut path: [u8], engine: bool) -> u64 {
+    let end = 0u64
+    for i in 0..path.len() {
+        if path[i] == 0 { break }
+        if path[i] == 47 { end = i+1 }
+    }
+    let name: [u8] = if engine { "orvia-engine" } else { "orvia" }
+    if end == 0 || end+name.len() >= path.len() { return 0 }
+    for i in 0..name.len() { path[end+i] = name[i] }
+    end+name.len()
+}
+
+fn unix_launch(children: std.cell.Cell<Children>, engine: u32) -> u32 needs { Posix, std.Unsafe } {
+    let path: [u8;4096] = [0;4096]
+    let limit = if std.os.target() is .MacOs {
+        let name: [u8;1024] = [0;1024]
+        let size = 1024u32
+        if Posix.executable_path(mut name,mut size) != 0 || Posix.resolve(name,mut path) == 0 { return 0 }
+        1024u64
+    } else {
+        let n = Posix.executable(c"/proc/self/exe",mut path)
+        if n <= 0 || n >= 4096 { return 0 }
+        4096u64
+    }
+    let length = sibling_name(mut path[..limit],engine != 0)
+    if length == 0 { return 0 }
+    provide { std.mem.Arena } {
+        let .Ok(program) = try std.ffi.CStr.from_bytes(path[..length]) else { return 0 }
+        start(children,program,0)
+    }
+}
+
+fn unix_open(children: std.cell.Cell<Children>, value: [u8]) -> u32 needs { Posix, std.Unsafe } {
+    let limit = if std.os.macos() { 1024u64 } else { 4096u64 }
+    if value.len() == 0 || value.len() >= limit { return 0 }
+    let program = if std.os.macos() { c"/usr/bin/open" } else { c"xdg-open" }
+    provide { std.mem.Arena } {
+        let .Ok(arg) = try std.ffi.CStr.from_bytes(value) else { return 0 }
+        start(children,program,arg.as_ptr())
+    }
+}
+
+test "sibling launch stays in the same directory and leaves room for the terminator" {
+    let path: [u8;20] = [47,97,47,120,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    assert sibling_name(mut path[..15],true) == 0
+    assert sibling_name(mut path[..16],true) == 15
+    let expected: [u8] = "/a/orvia-engine"
+    assert path[..15] == expected
+    assert sibling_name(mut path,false) == 8
+    assert path[..8] == expected[..8]
+}

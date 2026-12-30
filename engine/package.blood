@@ -3,17 +3,34 @@ Package {
     entry: "engine.main"
     version: "0.1.7"
     ffi: Ffi {
-        symbols: ["orvia_tray_*"]
+        symbols: [
+            "orvia_tray_*", "GetModuleHandleW", "RegisterClassA", "GetLastError", "RegisterWindowMessageA",
+            "CreateWindowExA", "LoadIconW", "Shell_NotifyIconW", "GetTickCount64", "GetWindowLongPtrA",
+            "SetWindowLongPtrA", "CreatePopupMenu", "AppendMenuW", "GetCursorPos", "SetForegroundWindow",
+            "TrackPopupMenu", "PostMessageA", "DestroyMenu", "DefWindowProcA", "MsgWaitForMultipleObjectsEx",
+            "PeekMessageA", "TranslateMessage", "DispatchMessageA", "DestroyWindow",
+            "g_rc_box_*", "g_bus_*", "g_dbus_*", "g_object_*", "g_variant_new_*", "g_signal_connect_data",
+            "g_timeout_add", "g_source_remove", "g_main_context_iteration", "dbusmenu_*",
+            "objc_*", "sel_registerName", "class_addMethod", "NSApplication", "NSStatusBar", "NSMenu",
+            "NSMenuItem", "NSString", "NSDate", "NSImage", "NSBitmapImageRep", "NSGraphicsContext", "NSColor",
+            "NSBezierPath", "alloc", "stringWithUTF8String:", "sharedApplication", "setActivationPolicy:",
+            "finishLaunching", "systemStatusBar", "statusItemWithLength:", "removeStatusItem:",
+            "initWithSize:",
+            "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+            "setSize:", "addRepresentation:", "graphicsContextWithBitmapImageRep:", "saveGraphicsState",
+            "setCurrentContext:", "restoreGraphicsState", "blackColor", "setStroke",
+            "bezierPathWithOvalInRect:", "setLineWidth:", "stroke", "setTemplate:", "button", "setImage:",
+            "setToolTip:", "initWithTitle:", "initWithTitle:action:keyEquivalent:",
+            "addItemWithTitle:action:keyEquivalent:", "setTarget:", "setTag:", "tag", "setMenu:", "menu",
+            "itemAtIndex:", "setTitle:", "dateWithTimeIntervalSinceNow:",
+            "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:", "updateWindows"
+        ]
         windows: Link {
-            c_sources: ["tray_windows.c"]
             libs: ["user32", "shell32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
-        macos: Link { c_sources: ["tray_apple.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        macos: Link { frameworks: ["AppKit"] }
         linux: Link {
-            c_sources: ["tray_linux.c"]
-            c_flags: ["-I/usr/include/libdbusmenu-glib-0.4", "-I/usr/include/glib-2.0",
-                      "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"]
             libs: ["dbusmenu-glib", "gio-2.0", "gobject-2.0", "glib-2.0"]
         }
     }

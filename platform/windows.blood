@@ -1,0 +1,186 @@
+namespace desktop
+
+@target(os: "windows")
+extern service Win {
+    fn ui_language() -> u16 = "GetUserDefaultUILanguage"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn window_pid(hwnd: u64, mut id: u32) -> u32 = "GetWindowThreadProcessId"
+    fn owner(hwnd: u64, relation: u32) -> u64 = "GetWindow"
+    fn title(hwnd: u64, @ptr mut name: [u16], cap: i32) -> i32 = "GetWindowTextW"
+    fn iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn show(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn activate(hwnd: u64) -> i32 = "SetForegroundWindow"
+    @c_symbol("orvia_host_own_window")
+    fn own() -> std.ffi.CFn<u64>
+    fn windows(thread: u32, cb: std.ffi.CFn<u64>, mut result: u64) -> i32 = "EnumThreadWindows"
+    fn module_name(module: u64, @ptr mut out: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+    fn create(@ptr path: [u16], cmd: u64, process_attrs: u64, thread_attrs: u64,
+        inherit: i32, flags: u32, env: u64, cwd: u64, startup: Startup, mut child: Child) -> i32 = "CreateProcessW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn wide(page: u32, flags: u32, @ptr value: [u8], n: i32, @ptr mut out: [u16], cap: i32) -> i32 = "MultiByteToWideChar"
+    fn execute(hwnd: u64, @ptr verb: [u16], @ptr value: [u16], args: u64, dir: u64, how: i32) -> i64 = "ShellExecuteW"
+    fn session(pid: u32, mut number: u32) -> i32 = "ProcessIdToSessionId"
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first(snapshot: u64, mut entry: ProcEntry) -> i32 = "Process32FirstW"
+    fn next(snapshot: u64, mut entry: ProcEntry) -> i32 = "Process32NextW"
+    fn process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn image(handle: u64, flags: u32, @ptr mut path: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn compare(@ptr a: [u16], @ptr b: [u16]) -> i32 = "_wcsicmp"
+}
+
+// The primary language occupies the low ten bits of LANGID. LANG_JAPANESE is 0x11.
+fn windows_japanese() -> u32 needs { Win } {
+    if (Win.ui_language() & 1023u16) == 17 { 1 } else { 0 }
+}
+
+@target(os: "windows")
+@c_fn("orvia_host_own_window")
+fn own_window(hwnd: u64, mut result: u64) -> i32 needs { Win } {
+    let pid = 0u32
+    let _ = Win.window_pid(hwnd, mut pid)
+    if pid != Win.process_id() || Win.owner(hwnd,4) != 0 { return 1 }
+    let title: [u16;128] = [0;128]
+    if Win.title(hwnd, mut title, 128) < 5 { return 1 }
+    // UTF-16 for the title prefix Orvia.
+    let prefix: [u16;5] = [79,114,118,105,97]
+    for i in 0..5 { if title[i] != prefix[i] { return 1 } }
+    result = hwnd
+    0
+}
+
+fn windows_visible(raise: u32) -> u32 needs { Win } {
+    let hwnd = 0u64
+    let _ = Win.windows(Win.thread_id(),Win.own(),mut hwnd)
+    if hwnd == 0 { return 1 }
+    if raise != 0 {
+        let _ = Win.show(hwnd,if Win.iconic(hwnd) != 0 { 9 } else { 5 })
+        let _ = Win.activate(hwnd)
+    }
+    if Win.is_visible(hwnd) != 0 && Win.iconic(hwnd) == 0 { 1 } else { 0 }
+}
+
+@repr(C)
+struct Startup {
+    size: u32
+    reserved: u64 = 0
+    desktop_name: u64 = 0
+    title: u64 = 0
+    x: u32 = 0
+    y: u32 = 0
+    x_size: u32 = 0
+    y_size: u32 = 0
+    x_chars: u32 = 0
+    y_chars: u32 = 0
+    fill: u32 = 0
+    flags: u32 = 0
+    show: u16 = 0
+    reserved_len: u16 = 0
+    reserved_data: u64 = 0
+    stdin_handle: u64 = 0
+    stdout_handle: u64 = 0
+    stderr_handle: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct Child { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
+@repr(C)
+struct ProcEntry {
+    size: u32
+    uses: u32 = 0
+    pid: u32 = 0
+    heap: u64 = 0
+    module_id: u32 = 0
+    threads: u32 = 0
+    parent: u32 = 0
+    priority: i32 = 0
+    flags: u32 = 0
+    name: [u16;260] = [0;260]
+}
+
+fn wide_name(s: str) -> Vec<u16> {
+    let result = std.utf16.utf8_to_utf16(s)
+    result.push(0)
+    move result
+}
+
+fn sibling(mut path: [u16], name: [u16]) -> bool needs { Win } {
+    let n = Win.module_name(0,mut path,path.len().to_u32()).to_u64()
+    if n == 0 || n >= path.len() { return false }
+    while n > 0 && path[n-1] != 92 { n = n-1 }
+    if n == 0 || path.len()-n < 31 || n+name.len() > path.len() { return false }
+    for i in 0..name.len() { path[n+i] = name[i] }
+    true
+}
+
+fn windows_launch(engine: u32) -> u32 needs { Win } {
+    let path: [u16;32768] = [0;32768]
+    let name = wide_name(if engine != 0 { "orvia-engine.exe" } else { "orvia.exe" })
+    if !sibling(mut path,name) { return 0 }
+    let info = Startup { size: std.mem.size_of<Startup>().to_u32() }
+    let child = Child {}
+    // CREATE_NO_WINDOW. Do not inherit handles from the current process.
+    if Win.create(path,0,0,0,0,0x08000000,0,0,info,mut child) == 0 { return 0 }
+    let _ = Win.close(child.thread)
+    let _ = Win.close(child.process)
+    1
+}
+
+fn windows_open(value: [u8]) -> u32 needs { Win } {
+    if value.len() == 0 || value.len() > 131072 { return 0 }
+    for byte in value { if byte == 0 { return 0 } }
+    let path: [u16;32768] = [0;32768]
+    let n = Win.wide(65001,8,value,value.len().to_i32(),mut path,32767)
+    if n == 0 { return 0 }
+    path[n.to_u64()] = 0
+    let prefix: [u8] = "https://"
+    if value.len() < prefix.len() || value[..prefix.len()] != prefix {
+        for i in 0..n.to_u64() { if path[i] == 47 { path[i] = 92 } }
+    }
+    // UTF-16 for the shell verb open.
+    let verb: [u16;5] = [111,112,101,110,0]
+    if Win.execute(0,verb,path,0,0,1) > 32 { 1 } else { 0 }
+}
+
+// Engines from before engine.pid must match both the session and sibling path.
+// Refuse ambiguous matches so a restart never signals the wrong engine.
+fn windows_legacy_engine() -> u32 needs { Win } {
+    let wanted: [u16;32768] = [0;32768]
+    let path: [u16;32768] = [0;32768]
+    let name = wide_name("orvia-engine.exe")
+    let session = 0u32
+    if !sibling(mut wanted,name) || Win.session(Win.process_id(),mut session) == 0 { return 0 }
+    let snapshot = Win.snapshot(2,0)
+    if snapshot == 0xffffffffffffffffu64 { return 0 }
+    defer { let _ = Win.close(snapshot) }
+    let entry = ProcEntry { size: std.mem.size_of<ProcEntry>().to_u32() }
+    let result = 0u32
+    let ok = Win.first(snapshot,mut entry)
+    while ok != 0 {
+        let id = 0u32
+        if Win.compare(entry.name,name) == 0 && Win.session(entry.pid,mut id) != 0 && id == session {
+            let handle = Win.process(0x1000,0,entry.pid)
+            if handle != 0 {
+                let n = 32768u32
+                let same = Win.image(handle,0,mut path,mut n) != 0 && Win.compare(path,wanted) == 0
+                let _ = Win.close(handle)
+                if same {
+                    if result != 0 { return 0 }
+                    result = entry.pid
+                }
+            }
+        }
+        ok = Win.next(snapshot,mut entry)
+    }
+    result
+}
+
+test "Windows launch and process records match the 64-bit SDK" {
+    assert std.mem.size_of<Startup>() == 104
+    assert std.mem.size_of<Child>() == 24
+    assert std.mem.size_of<ProcEntry>() == 568
+    let name = wide_name("Orvia")
+    assert name.len() == 6 && name[5] == 0
+}

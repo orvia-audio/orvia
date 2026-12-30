@@ -1,0 +1,244 @@
+namespace engine
+
+// The session bus keeps the engine independent of the display server. The
+// default GLib context dispatches all callbacks on the menu thread. Each
+// registration retains the state until GLib runs its destroy notification.
+@repr(C) @derive(Copy)
+struct LinuxMenu {
+    bus: u64 = 0
+    server: u64 = 0
+    show: u64 = 0
+    quit: u64 = 0
+    watcher: u32 = 0
+    item: u32 = 0
+    language: u32 = 0
+    selection: u32 = 0
+    elapsed: u32 = 0
+}
+
+@repr(C)
+struct BusVTable {
+    method: std.ffi.CFn<u64>
+    property: std.ffi.CFn<u64>
+    setter: u64 = 0
+    padding: [u64;8] = [0;8]
+}
+
+@target(os: "linux")
+extern service Bus {
+    @c_symbol("orvia_tray_property") fn property() -> std.ffi.CFn<u64>
+    @c_symbol("orvia_tray_method") fn method() -> std.ffi.CFn<u64>
+    @c_symbol("orvia_tray_appeared") fn appeared() -> std.ffi.CFn<u64>
+    @c_symbol("orvia_tray_activated") fn activated() -> std.ffi.CFn<u64>
+    @c_symbol("orvia_tray_elapsed") fn elapsed() -> std.ffi.CFn<u64>
+    @c_symbol("orvia_tray_disconnect") fn disconnect() -> std.ffi.CFn<u64>
+    @c_symbol("g_rc_box_release") fn destroy() -> std.ffi.CFn<u64>
+    fn alloc(size: u64) -> u64 = "g_rc_box_alloc0"
+    fn retain(data: u64) -> u64 = "g_rc_box_acquire"
+    fn release(data: u64) = "g_rc_box_release"
+    fn watch(kind: i32, name: std.ffi.CStr, flags: u32, appeared: std.ffi.CFn<u64>,
+        vanished: u64, data: u64, destroy: std.ffi.CFn<u64>) -> u32 = "g_bus_watch_name"
+    fn unwatch(id: u32) = "g_bus_unwatch_name"
+    fn reference(obj: u64) -> u64 = "g_object_ref"
+    fn unref(obj: u64) = "g_object_unref"
+    fn exit_on_close(bus: u64, exit: i32) = "g_dbus_connection_set_exit_on_close"
+    fn parse(xml: std.ffi.CStr, error: u64) -> u64 = "g_dbus_node_info_new_for_xml"
+    fn lookup(node: u64, name: std.ffi.CStr) -> u64 = "g_dbus_node_info_lookup_interface"
+    fn free_info(node: u64) = "g_dbus_node_info_unref"
+    fn register(bus: u64, path: std.ffi.CStr, info: u64, table: BusVTable, data: u64,
+        destroy: std.ffi.CFn<u64>, error: u64) -> u32 = "g_dbus_connection_register_object"
+    fn unregister(bus: u64, id: u32) -> i32 = "g_dbus_connection_unregister_object"
+    fn unique_name(bus: u64) -> std.ffi.CStr = "g_dbus_connection_get_unique_name"
+    fn call(bus: u64, owner: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr,
+        name: std.ffi.CStr, args: u64, result: u64, flags: u32, timeout: i32,
+        cancel: u64, callback: u64, data: u64) = "g_dbus_connection_call"
+    fn reply(invocation: u64, value: u64) = "g_dbus_method_invocation_return_value"
+    fn string(value: std.ffi.CStr) -> u64 = "g_variant_new_string"
+    fn boolean(value: i32) -> u64 = "g_variant_new_boolean"
+    fn integer(value: i32) -> u64 = "g_variant_new_int32"
+    fn path(value: std.ffi.CStr) -> u64 = "g_variant_new_object_path"
+    fn tuple(@ptr args: [u64], count: u64) -> u64 = "g_variant_new_tuple"
+    fn server(path: std.ffi.CStr) -> u64 = "dbusmenu_server_new"
+    fn root(server: u64, entry: u64) = "dbusmenu_server_set_root"
+    fn entry(id: i32) -> u64 = "dbusmenu_menuitem_new_with_id"
+    fn append(root: u64, entry: u64) -> i32 = "dbusmenu_menuitem_child_append"
+    fn label(entry: u64, property: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "dbusmenu_menuitem_property_set"
+    fn connect(entry: u64, signal: std.ffi.CStr, callback: std.ffi.CFn<u64>,
+        data: u64, destroy: std.ffi.CFn<u64>, flags: u32) -> u64 = "g_signal_connect_data"
+    fn timeout(ms: u32, callback: std.ffi.CFn<u64>, data: u64) -> u32 = "g_timeout_add"
+    fn cancel(id: u32) -> i32 = "g_source_remove"
+    fn iterate(context: u64, block: i32) -> i32 = "g_main_context_iteration"
+}
+
+fn item_xml() -> str {
+    let xml = "<node><interface name='org.kde.StatusNotifierItem'>"
+    for name in ["Category","Id","Title","Status","IconName","Menu","ItemIsMenu","WindowId"] {
+        let kind = match name { "Menu" => "o", "ItemIsMenu" => "b", "WindowId" => "i", _ => "s" }
+        xml.push("<property name='${name}' type='${kind}' access='read'/>")
+    }
+    for name in ["Activate","SecondaryActivate","ContextMenu","Scroll"] {
+        let kind = if name == "Scroll" { "s" } else { "i" }
+        xml.push("<method name='${name}'><arg type='i'/><arg type='${kind}'/></method>")
+    }
+    xml.push("</interface></node>")
+    xml
+}
+
+@target(os: "linux")
+@c_fn("orvia_tray_property")
+fn tray_property(_bus: u64, _sender: u64, _path: u64, _iface: u64,
+    name: std.ffi.CStr, _error: u64, _data: u64) -> u64 needs { Bus } {
+    let key = name.to_str() ?? ""
+    match key {
+        "Category" => Bus.string(c"ApplicationStatus")
+        "Status" => Bus.string(c"Active")
+        "Title" => Bus.string(c"Orvia")
+        "ItemIsMenu" => Bus.boolean(0)
+        "WindowId" => Bus.integer(0)
+        "Menu" => Bus.path(c"/Menu")
+        _ => Bus.string(c"orvia") // Id and installed hicolor icon
+    }
+}
+
+@target(os: "linux")
+@c_fn("orvia_tray_method")
+fn tray_method(_bus: u64, _sender: u64, _path: u64, _iface: u64, name: std.ffi.CStr,
+    _params: u64, invocation: u64, mut menu: LinuxMenu) needs { Bus } {
+    let key = name.to_str() ?? ""
+    if key == "Activate" { menu.selection = 1 }
+    Bus.reply(invocation,0)
+}
+
+@target(os: "linux")
+@c_fn("orvia_tray_activated")
+fn tray_activated(entry: u64, _time: u32, mut menu: LinuxMenu) {
+    if entry == menu.show { menu.selection = 1 }
+    if entry == menu.quit { menu.selection = 2 }
+}
+
+@target(os: "linux")
+@c_fn("orvia_tray_disconnect")
+fn tray_disconnect(data: u64, _closure: u64) needs { Bus } {
+    Bus.release(data)
+}
+
+fn option(root: u64, id: i32, data: u64) -> u64 needs { Bus } {
+    let entry = Bus.entry(id)
+    let _ = Bus.append(root,entry)
+    let _ = Bus.connect(entry,c"item-activated",Bus.activated(),Bus.retain(data),Bus.disconnect(),0)
+    entry
+}
+
+fn set_labels(menu: LinuxMenu) needs { Bus } {
+    provide { std.mem.Arena } {
+        for id in 1..3 {
+            let label = tray_label(id.to_u32(),menu.language != 0)
+            let .Ok(value) = try std.ffi.CStr.from_str(label) else { return }
+            let _ = Bus.label(if id == 1 { menu.show } else { menu.quit },c"label",value)
+        }
+    }
+}
+
+fn detach(mut menu: LinuxMenu) needs { Bus } {
+    if menu.item != 0 { let _ = Bus.unregister(menu.bus,menu.item) }
+    for obj in [menu.show,menu.quit,menu.server,menu.bus] {
+        if obj != 0 { Bus.unref(obj) }
+    }
+    menu.item = 0
+    menu.show = 0
+    menu.quit = 0
+    menu.server = 0
+    menu.bus = 0
+}
+
+fn register_item(bus: u64, data: u64) -> u32 needs { Bus } {
+    provide { std.mem.Arena } {
+        let .Ok(xml) = try std.ffi.CStr.from_str(item_xml()) else { return 0 }
+        let node = Bus.parse(xml,0)
+        if node == 0 { return 0 }
+        defer { Bus.free_info(node) }
+        let iface = Bus.lookup(node,c"org.kde.StatusNotifierItem")
+        if iface == 0 { return 0 }
+        let table = BusVTable { method: Bus.method(), property: Bus.property() }
+        let id = Bus.register(bus,c"/StatusNotifierItem",iface,table,Bus.retain(data),Bus.destroy(),0)
+        if id == 0 { Bus.release(data) }
+        id
+    }
+}
+
+@target(os: "linux")
+@c_fn("orvia_tray_appeared")
+fn tray_appeared(bus: u64, _name: u64, owner: std.ffi.CStr, data: u64) {
+    provide { std.Unsafe, Bus } {
+        let state = std.ffi.MutPtr.from_raw<LinuxMenu>(data)
+        let menu = state.read()
+        if menu.watcher == 0 { return }
+        if menu.item == 0 || menu.bus != bus {
+            detach(mut menu)
+            menu.bus = Bus.reference(bus)
+            Bus.exit_on_close(bus,0)
+            menu.item = register_item(bus,data)
+            if menu.item == 0 {
+                state.write(menu)
+                return
+            }
+            menu.server = Bus.server(c"/Menu")
+            let root = Bus.entry(0)
+            menu.show = option(root,1,data)
+            menu.quit = option(root,2,data)
+            set_labels(menu)
+            Bus.root(menu.server,root)
+            Bus.unref(root)
+            state.write(menu)
+        }
+        // Repeat registration when the panel or shell restarts.
+        let args = [Bus.string(Bus.unique_name(bus))]
+        Bus.call(bus,owner,c"/StatusNotifierWatcher",c"org.kde.StatusNotifierWatcher",
+            c"RegisterStatusNotifierItem",Bus.tuple(args,1),0,0,3000,0,0,0)
+    }
+}
+
+@target(os: "linux")
+@c_fn("orvia_tray_elapsed")
+fn tray_elapsed(mut menu: LinuxMenu) -> i32 {
+    menu.elapsed = 1
+    0
+}
+
+fn poll_linux(handle: std.cell.Cell<u64>, ja: u32, ms: u32) -> u32 needs { Bus, std.Unsafe } {
+    if handle.get() == 0 { handle.set(Bus.alloc(std.mem.size_of<LinuxMenu>())) }
+    let data = handle.get()
+    let state = std.ffi.MutPtr.from_raw<LinuxMenu>(data)
+    let menu = state.read()
+    if menu.watcher == 0 {
+        menu.watcher = Bus.watch(2,c"org.kde.StatusNotifierWatcher",0,Bus.appeared(),0,Bus.retain(data),Bus.destroy())
+    }
+    if menu.language != ja {
+        menu.language = ja
+        if menu.server != 0 { set_labels(menu) }
+    }
+    menu.elapsed = 0
+    state.write(menu)
+    let timer = Bus.timeout(ms,Bus.elapsed(),data)
+    loop {
+        menu = state.read()
+        if menu.elapsed != 0 || menu.selection != 0 { break }
+        let _ = Bus.iterate(0,1)
+    }
+    if menu.elapsed == 0 { let _ = Bus.cancel(timer) }
+    let result = menu.selection
+    menu.selection = 0
+    state.write(menu)
+    result
+}
+
+fn close_linux(data: u64) needs { Bus, std.Unsafe } {
+    if data == 0 { return }
+    let state = std.ffi.MutPtr.from_raw<LinuxMenu>(data)
+    let menu = state.read()
+    if menu.watcher != 0 { Bus.unwatch(menu.watcher) }
+    menu.watcher = 0
+    detach(mut menu)
+    state.write(menu)
+    Bus.release(data)
+}

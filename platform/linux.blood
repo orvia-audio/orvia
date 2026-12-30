@@ -1,0 +1,126 @@
+namespace desktop
+
+// XCB cookies each contain one 32-bit request sequence number.
+@repr(C) @derive(Copy)
+struct Roots { data: u64, remaining: i32, index: i32 }
+
+@derive(Copy)
+struct XWindow { tried: bool = false, connection: u64 = 0, id: u32 = 0, root: u32 = 0 }
+
+@target(os: "linux")
+extern service Xcb {
+    fn env(key: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    fn pid() -> u32 = "getpid"
+    fn free(ptr: u64) = "free"
+    fn connect(display: u64, mut screen: i32) -> u64 = "xcb_connect"
+    fn error(c: u64) -> i32 = "xcb_connection_has_error"
+    fn disconnect(c: u64) = "xcb_disconnect"
+    fn setup(c: u64) -> u64 = "xcb_get_setup"
+    fn roots(setup: u64) -> Roots = "xcb_setup_roots_iterator"
+    fn next(mut roots: Roots) = "xcb_screen_next"
+    fn intern(c: u64, only_existing: u8, len: u16, name: std.ffi.CStr) -> u32 = "xcb_intern_atom"
+    fn atom(c: u64, cookie: u32, error: u64) -> u64 = "xcb_intern_atom_reply"
+    fn query_tree(c: u64, parent: u32) -> u32 = "xcb_query_tree"
+    fn tree(c: u64, cookie: u32, error: u64) -> u64 = "xcb_query_tree_reply"
+    fn ids(tree: u64) -> std.ffi.Ptr<u32> = "xcb_query_tree_children"
+    fn count(tree: u64) -> i32 = "xcb_query_tree_children_length"
+    fn get(c: u64, delete: u8, window: u32, atom: u32, kind: u32, offset: u32, count: u32) -> u32 = "xcb_get_property"
+    fn property(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_property_reply"
+    fn length(reply: u64) -> i32 = "xcb_get_property_value_length"
+    fn value(reply: u64) -> std.ffi.Ptr<u32> = "xcb_get_property_value"
+    fn map(c: u64, id: u32) -> u32 = "xcb_map_window"
+    fn send(c: u64, propagate: u8, root: u32, mask: u32, @ptr event: [u32]) -> u32 = "xcb_send_event"
+    fn flush(c: u64) -> i32 = "xcb_flush"
+    fn attributes(c: u64, id: u32) -> u32 = "xcb_get_window_attributes"
+    fn status(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_window_attributes_reply"
+}
+
+fn linux_japanese() -> u32 needs { Xcb } {
+    for key in [c"LC_ALL",c"LC_MESSAGES",c"LANG"] {
+        if Xcb.env(key) is .Some(name) && name.len() != 0 {
+            if (try name.to_str()) is .Ok(locale) && locale.starts_with("ja") { return 1 }
+            return 0
+        }
+    }
+    0
+}
+
+fn atom(c: u64, name: std.ffi.CStr) -> u32 needs { Xcb, std.Unsafe } {
+    let reply = Xcb.atom(c,Xcb.intern(c,0,name.len().to_u16(),name),0)
+    if reply == 0 { return 0 }
+    defer Xcb.free(reply)
+    // xcb_intern_atom_reply_t.atom follows the eight-byte reply header.
+    std.ffi.Ptr.from_raw<u32>(reply).read_at(2)
+}
+
+fn owned_window(c: u64, id: u32, pid_atom: u32) -> bool needs { Xcb, std.Unsafe } {
+    let reply = Xcb.property(c,Xcb.get(c,0,id,pid_atom,6,0,1),0) // XCB_ATOM_CARDINAL
+    if reply == 0 { return false }
+    defer Xcb.free(reply)
+    // Check the format and reply length before dereferencing the PID.
+    std.ffi.Ptr.from_raw<u8>(reply).read_at(1) == 32 && Xcb.length(reply) == 4 && Xcb.value(reply).read() == Xcb.pid()
+}
+
+// A window manager may wrap its clients in one or two parent windows.
+fn locate(c: u64, parent: u32, pid_atom: u32, depth: u32) -> u32 needs { Xcb, std.Unsafe } {
+    let tree = Xcb.tree(c,Xcb.query_tree(c,parent),0)
+    if tree == 0 { return 0 }
+    defer Xcb.free(tree)
+    let ids = Xcb.ids(tree)
+    let n = Xcb.count(tree)
+    while n > 0 {
+        n = n-1
+        let id = ids.read_at(n.to_u64())
+        if owned_window(c,id,pid_atom) { return id }
+        if depth != 0 {
+            let child = locate(c,id,pid_atom,depth-1)
+            if child != 0 { return child }
+        }
+    }
+    0
+}
+
+fn find_window() -> XWindow needs { Xcb, std.Unsafe } {
+    let screen = 0i32
+    let c = Xcb.connect(0,mut screen)
+    if c != 0 {
+        if Xcb.error(c) == 0 {
+            let roots = Xcb.roots(Xcb.setup(c))
+            while roots.remaining > 0 && screen > 0 { Xcb.next(mut roots); screen = screen-1 }
+            if roots.remaining > 0 && roots.data != 0 {
+                let root = std.ffi.Ptr.from_raw<u32>(roots.data).read()
+                let id = locate(c,root,atom(c,c"_NET_WM_PID"),2)
+                if id != 0 { return XWindow { tried: true, connection: c, id, root } }
+            }
+        }
+        Xcb.disconnect(c)
+    }
+    XWindow { tried: true }
+}
+
+fn disconnect(window: std.cell.Cell<XWindow>) needs { Xcb } {
+    if std.os.target() is .Linux {
+        let c = window.get().connection
+        if c != 0 { Xcb.disconnect(c) }
+    }
+}
+
+fn linux_visible(window: std.cell.Cell<XWindow>, raise: u32) -> u32 needs { Xcb, std.Unsafe } {
+    if !window.get().tried && Xcb.env(c"DISPLAY") is .Some(_) { window.set(find_window()) }
+    let w = window.get()
+    // Native Wayland does not expose client window visibility through XCB.
+    if w.id == 0 { return 1 }
+    let c = w.connection
+    if raise != 0 {
+        let _ = Xcb.map(c,w.id)
+        // ClientMessage, 32-bit format, source application and current timestamp.
+        let event: [u32;8] = [33 | (32 << 8),w.id,atom(c,c"_NET_ACTIVE_WINDOW"),1,0,0,0,0]
+        let _ = Xcb.send(c,0,w.root,(1 << 20) | (1 << 19),event)
+        let _ = Xcb.flush(c)
+    }
+    let reply = Xcb.status(c,Xcb.attributes(c,w.id),0)
+    if reply == 0 { return 0 }
+    defer Xcb.free(reply)
+    // xcb_get_window_attributes_reply_t.map_state == XCB_MAP_STATE_VIEWABLE.
+    if std.ffi.Ptr.from_raw<u8>(reply).read_at(26) == 2 { 1 } else { 0 }
+}

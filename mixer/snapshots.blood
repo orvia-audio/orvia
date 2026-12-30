@@ -103,8 +103,18 @@ fn fixture(name: str, ja: bool) -> Panel {
 // Independent entry point, excluded from the installed application.
 namespace orvia.snapshots
 
+// A fixture should never activate external windows or start an engine.
+layer FixtureShell: desktop.Shell {
+    fn japanese() -> u32 { 0 }
+    fn visible(raise: u32) -> u32 { 1 }
+    fn launch(engine: u32) -> u32 { 0 }
+    fn reap() {}
+    fn open(path: [u8]) -> u32 { 0 }
+    fn legacy_engine() -> u32 { 0 }
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, desktop.Audio, desktop.Shell, orvia.Storage, orvia.Releases, mix.Kernels } {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, desktop.Audio, FixtureShell, orvia.Storage, orvia.Releases, mix.Kernels } {
         let name = std.os.env("ORVIA_SNAPSHOT_SCENE") ?? "mixer"
         let panel = orvia.fixture(name,(std.os.env("ORVIA_SNAPSHOT_LANGUAGE") ?? "en") == "ja")
         orvia.window(mut panel)

@@ -144,7 +144,9 @@ fn run() -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, de
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, desktop.Audio, desktop.Shell, Storage, Releases, std.tasks.PoolTasks, mix.Kernels } {
-        try { run()? } catch { std.sys.IoError { .. } => 1 }
+    provide { std.Unsafe, desktop.ShellApi } {
+        provide { ui.WindowHost, std.sys.Host, desktop.Audio, desktop.NativeShell, Storage, Releases, std.tasks.PoolTasks, mix.Kernels } {
+            try { run()? } catch { std.sys.IoError { .. } => 1 }
+        }
     }
 }

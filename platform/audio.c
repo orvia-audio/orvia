@@ -307,7 +307,19 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
     if (s->playing || ready) {
         s->playing = 1;
         atomic_store(&s->started,true);
+        const double limit = 0.003;
         double drift = ((double)(w-r)-target)/(800.0*target);
+#ifdef __APPLE__
+        // When playback skips callbacks, the Mac reserve can approach
+        // expiry even after both devices are back on time. Recover the
+        // excess above a normal input burst if the oldest sample would
+        // expire by the next callback. Stay within the usual rate limit.
+        if (s->processed && !long_period && w-r>target+period) {
+            const size_t ahead_ms = (n+FRAMES_PER_MS-1)/FRAMES_PER_MS;
+            if (now+ahead_ms > s->times[r%s->capacity]+STALL_MS)
+                drift = limit;
+        }
+#endif
         if (long_period && w>r) {
             // Include time since the most recent input burst. Otherwise the
             // variation within a period looks like independent clock drift.
@@ -315,7 +327,6 @@ void audio_playback(Stream *s, void *out, size_t n, unsigned channels) {
             const uint64_t ahead = w-r+(now>latest ? now-latest : 0)*FRAMES_PER_MS;
             drift = ((double)ahead-goal)/(800.0*4*BLOCK);
         }
-        const double limit = 0.003;
         double step = 1.0+fmax(-limit,fmin(limit,drift));
         // If a late input leaves the block a few frames short, finish it
         // within the same clock correction limit. Keep the right neighbor

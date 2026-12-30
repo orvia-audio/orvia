@@ -312,6 +312,44 @@ static void pending_bursts(void) {
 }
 
 #ifdef __APPLE__
+// Skip two alternate playback callbacks while capture keeps running.
+// Once the callbacks are regular, a single 6 ms delay must not expire
+// the end of a block. This cannot fill the skipped hardware callbacks.
+static void late_playback(void) {
+    enum { period=512, skip=2*48000/period, late=skip+3*48000/period };
+    Frame signal[period], rendered[period], block[BLOCK];
+    for (int i=0; i<period; ++i) signal[i]=(Frame){.25f,-.25f};
+    for (size_t phase=0; phase<period; phase+=8) {
+        simulated_ms=1000;
+        Stream *in=open_stream(1,1,NULL), *out=open_stream(0,1,NULL);
+        const uint64_t mic=(uint64_t)in, cable=(uint64_t)out;
+        size_t capture=period;
+        for (size_t i=1; i<=late+100; ++i) {
+            if (i==skip || i==skip+2) continue;
+            size_t playback=i*period+phase;
+            if (i==late) playback+=6*48;
+            while (capture<=playback) {
+                simulated_ms=1000+capture/48;
+                audio_capture(in,signal,period,2);
+                while (orvia_audio_counter(mic,3)>=BLOCK) {
+                    assert(orvia_audio_pull(mic,block,2*BLOCK,0)==BLOCK);
+                    assert(orvia_audio_forward(mic,cable,block,2*BLOCK)==BLOCK);
+                }
+                capture+=period;
+            }
+            simulated_ms=1000+playback/48;
+            audio_playback(out,rendered,period,2);
+            if (atomic_load(&out->started)) assert(!memcmp(signal,rendered,sizeof(signal)));
+            else assert(playback+period<=4800);
+        }
+        assert(!orvia_audio_counter(cable,1) && !orvia_audio_counter(cable,2));
+        assert(!orvia_audio_counter(mic,2));
+        orvia_audio_close(mic);
+        orvia_audio_close(cable);
+    }
+    simulated_ms=0;
+}
+
 // Both devices keep delivering 512 frames while processing pauses for
 // 50 ms. Test each relative phase in steps of eight frames.
 static void delayed_worker(void) {
@@ -600,6 +638,7 @@ int main(void) {
     pending_bursts();
 #ifdef __APPLE__
     delayed_worker();
+    late_playback();
 #endif
     resume_large_period();
     interpolation_limit();

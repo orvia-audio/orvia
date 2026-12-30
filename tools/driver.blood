@@ -1,0 +1,120 @@
+namespace tooling
+
+priv const KIT_VERSION: str = "10.0.26100.0"
+priv const KMDF: str = "1.15"
+
+struct DriverKit { wdk: str, package: str, sign_tool: str }
+
+fn build_driver(kits: str, test_sign: bool) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, Signatures
+} fails { std.sys.IoError } {
+    let wdk = "$kits/Microsoft.Windows.WDK.x64.10.0.26100.6584/c"
+    let sdk = "$kits/Microsoft.Windows.SDK.CPP.10.0.26100.1/c"
+    if !std.sys.Fs.exists("$wdk/include")? {
+        fail problem("Restore the pinned Microsoft.Windows.WDK.x64 NuGet package first. See driver/README.md")
+    }
+    let src = std.sys.Fs.resolve("driver/Source")?
+    std.sys.Fs.make_dir_all("target/driver/package")?
+    let work = std.sys.Fs.resolve("target/driver")?
+    let package = "$work/package"
+    let compiler = command(["cl.exe","/nologo","/c","/O2","/kernel","/Zl","/GS","/GR-","/W3","/MP"])
+    for define in ["_AMD64_","AMD64","_WIN64","_WIN32","UNICODE","_UNICODE","_WIN32_WINNT=0x0A00",
+        "NTDDI_VERSION=0x0A00000B","PC_IMPLEMENTATION","_USE_WAVERT_","_USE_IPortClsRuntimePower",
+        "_NEW_DELETE_OPERATORS_","KMDF_VERSION_MAJOR=1","KMDF_VERSION_MINOR=15"] {
+        std.sys.arg(mut compiler,"/D$define")
+    }
+    for dir in ["$wdk/include/$KIT_VERSION/km","$wdk/include/$KIT_VERSION/km/crt","$wdk/include/$KIT_VERSION/shared",
+        "$sdk/include/$KIT_VERSION/shared","$wdk/include/wdf/kmdf/$KMDF","$src/Inc","$src/Filters","$src/Main","$src/Utilities"] {
+        std.sys.arg(mut compiler,"/I$dir")
+    }
+    let linker = command(["link.exe","/nologo","/driver","/subsystem:native,10.00","/machine:x64","/nodefaultlib",
+        "/entry:FxDriverEntry","/dynamicbase","/nxcompat","/integritycheck","/opt:ref","/opt:icf",
+        "/out:$package/OrviaAudio.sys","/libpath:$wdk/lib/$KIT_VERSION/km/x64","/libpath:$wdk/lib/wdf/kmdf/x64/$KMDF",
+        "ntoskrnl.lib","hal.lib","wmilib.lib","portcls.lib","ks.lib","stdunk.lib","libcntpr.lib",
+        "BufferOverflowFastFailK.lib","WdfLdr.lib","WdfDriverEntry.lib"])
+    for dir in ["Main","Filters","Utilities"] {
+        for file in std.sys.Fs.list("$src/$dir")? {
+            if (try std.text.strip_suffix(file.name,".cpp")) is .Ok(stem) {
+                std.sys.arg(mut compiler,"$src/$dir/${file.name}")
+                std.sys.arg(mut linker,"$stem.obj")
+            }
+        }
+    }
+    std.sys.in_dir(mut compiler,work)
+    std.sys.in_dir(mut linker,work)
+    let _ = capture(compiler)?
+    let _ = capture(linker)?
+    let inf = std.text.replace(read("$src/Main/OrviaAudio.inx")?,r#"$ARCH$"#,"amd64")
+    let text = std.text.replace(inf,r#"$KMDFVERSION$"#,KMDF)
+    let bytes = Vec.new<u8>()
+    bytes.push_u16_le(0xfeff)
+    for unit in std.utf16.utf8_to_utf16("$text\r\n") { bytes.push_u16_le(unit) }
+    std.sys.Fs.write_atomic("$package/OrviaAudio.inf",bytes)?
+    let sign_tool = "$sdk/bin/$KIT_VERSION/x64/signtool.exe"
+    let kit = DriverKit { wdk, package, sign_tool }
+    if !test_sign { kit.catalog("")?; return }
+
+    // Create only a non-exportable development key. Keep the public DER
+    // certificate next to the package, without changing any trust store.
+    let dir = scratch(work)?
+    defer discard_tree(dir)
+    let container = "Orvia-Test-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    let request = std.text.replace(read("driver/test-signing.inf")?,"@CONTAINER@",container)
+    std.sys.Fs.write_atomic("$dir/request.inf",request)?
+    let request_cmd = command(["certreq.exe","-new","-q","-user","-binary","$dir/request.inf","$dir/test.cer"])
+    request_cmd.timeout_ns = 90*SECOND
+    let result = try {
+        let _ = capture(request_cmd)?
+        kit.sign_package(work,"$dir/test.cer")?
+    }
+    // Always address this request's unique key, even if issuance failed
+    // after key generation. Do not touch the machine store or trusted roots.
+    let removal = command(["certutil.exe","-user","-silent","-csp","Microsoft Software Key Storage Provider",
+        "-delkey",container.clone()])
+    removal.timeout_ns = 30*SECOND
+    let removed = try capture(removal)
+    if removed is .Err(e) {
+        std.sys.Stdio.eprintln("Could not confirm test key cleanup for $container: ${e.path}")
+    }
+    result?
+    let _ = removed?
+    verify_driver(work)?
+}
+
+fn DriverKit.sign_package(kit: DriverKit, work: str, path: str) needs {
+    std.sys.Fs, std.sys.Process
+} fails { std.sys.IoError } {
+    let cert = std.sys.Fs.read(path)?
+    // The thumbprint identifies the temporary certificate to SignTool.
+    // Both signatures use SHA-256. No private key bytes enter this process.
+    let thumbprint = std.enc.hex_str(std.crypto.sha1(cert))
+    let signed = try {
+        std.sys.Fs.write_atomic("$work/Orvia-Test.cer",cert)?
+        kit.catalog(thumbprint)?
+    }
+    let cleanup = command(["certutil.exe","-user","-silent","-delstore","My",thumbprint])
+    cleanup.timeout_ns = 30*SECOND
+    let _ = capture(cleanup)?
+    if signed is .Err(e) { fail e }
+}
+
+fn DriverKit.catalog(kit: DriverKit, thumbprint: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let DriverKit { wdk, package, sign_tool } = kit
+    if thumbprint != "" {
+        run([sign_tool.clone(),"sign","/fd","SHA256","/sha1",thumbprint.clone(),"$package/OrviaAudio.sys"])?
+    }
+    run(["$wdk/tools/$KIT_VERSION/x64/infverif.exe","/w","$package/OrviaAudio.inf"])?
+    run(["$wdk/bin/$KIT_VERSION/x86/Inf2Cat.exe","/driver:$package","/os:10_CO_X64","/uselocaltime"])?
+    if thumbprint != "" {
+        run([sign_tool.clone(),"sign","/fd","SHA256","/sha1",thumbprint.clone(),"$package/OrviaAudio.cat"])?
+    }
+}
+
+fn driver(rest: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Signatures } fails { std.sys.IoError } {
+    let args = Args.parse(rest,["--test-sign"],["--wdk"])?
+    args.count(0,"build-driver [--test-sign] [--wdk DIRECTORY]")?
+    if std.os.target() is .Windows {
+        let kits = std.sys.Fs.resolve(args.get("--wdk","target/wdk"))?
+        build_driver(kits,args.has("--test-sign"))?
+    } else { fail problem("Driver builds require Windows") }
+}

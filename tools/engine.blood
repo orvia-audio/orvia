@@ -1,0 +1,206 @@
+namespace tooling
+
+// Run the engine with missing endpoints. Keep tray startup separate from
+// observed idle time. The first pair warms the executable and driver caches.
+@target(os: "windows")
+extern service Metrics {
+    fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn times(handle: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn counters(handle: u64, @ptr mut info: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first(handle: u64, @ptr mut info: [u32]) -> i32 = "Thread32First"
+    fn next(handle: u64, @ptr mut info: [u32]) -> i32 = "Thread32Next"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+}
+
+fn thread_count(pid: u32) -> u64 needs { Metrics } fails { std.sys.IoError } {
+    let snapshot = Metrics.snapshot(4,0) // TH32CS_SNAPTHREAD
+    ensure(snapshot != std.u64.MAX,"Cannot enumerate threads")?
+    defer { let _ = Metrics.close(snapshot) }
+    let entry: [u32;7] = [28,0,0,0,0,0,0] // THREADENTRY32
+    let count = 0u64
+    let ok = Metrics.first(snapshot,mut entry)
+    while ok != 0 {
+        if entry[0] >= 16 && entry[3] == pid { count = count+1 }
+        entry[0] = 28
+        ok = Metrics.next(snapshot,mut entry)
+    }
+    ensure(count > 0,"No engine threads found")?
+    count
+}
+
+@derive(Copy)
+struct Reading {
+    cpu_ms: f64, working_set: u64, peak: u64 = 0, private_bytes: u64 = 0
+}
+
+fn darwin_usage(value: str) -> Reading fails { std.sys.IoError } {
+    let fields = std.text.split_whitespace(value)
+    ensure(fields.len() == 2,"Unexpected ps output: $value")?
+    let .Ok(clock) = try std.text.split_once(fields[0],":") else { fail problem("Expected mm:ss.cc from ps") }
+    let .Ok(sec) = try std.num.parse_f64(clock.after) else { fail problem("Invalid seconds in ps output") }
+    ensure(sec >= 0.0 && sec < 60.0,"Seconds out of range in ps output")?
+    let ms = number(clock.before)?.to_f64()*60000.0+(sec*1000.0).round_ties_even()
+    Reading { cpu_ms: ms, working_set: number(fields[1])?*1024 }
+}
+
+fn sample_process(pid: u32) -> Reading needs { Metrics, std.sys.Process } fails { std.sys.IoError } {
+    if (std.os.target() is .Windows) {
+        let handle = Metrics.open(0x1000,0,pid) // PROCESS_QUERY_LIMITED_INFORMATION
+        ensure(handle != 0,"Cannot open engine process $pid")?
+        defer { let _ = Metrics.close(handle) }
+        let created = 0u64
+        let exited = 0u64
+        let kernel = 0u64
+        let user = 0u64
+        ensure(Metrics.times(handle,mut created,mut exited,mut kernel,mut user) != 0,"Cannot read process times")?
+        // 64-bit PROCESS_MEMORY_COUNTERS_EX. The first DWORD pair is cb and PageFaultCount.
+        let memory: [u64;10] = [0;10]
+        memory[0] = 80
+        ensure(Metrics.counters(handle,mut memory,80) != 0,"Cannot read process memory")?
+        return Reading { cpu_ms: (kernel+user).to_f64()/10000.0,
+            working_set: memory[2], peak: memory[1], private_bytes: memory[9] }
+    }
+    let cmd = command(["ps","-p","$pid","-o","time=,rss="])
+    cmd.timeout_ns = 5*SECOND
+    darwin_usage(capture(cmd)?)?
+}
+
+fn ms(ns: u64) -> f64 {
+    (ns.to_f64()/1000.0).round_ties_even()/1000.0
+}
+
+@derive(std.Json)
+struct MacSample {
+    build: str, round: u64, ready_ms: f64, rss_kib: u64,
+    settling_cpu_ms: f64, settling_ms: f64, cpu_ms: f64, interval_ms: f64
+}
+
+@derive(std.Json)
+struct WindowsSample {
+    @std.Json(rename: "Build") build: str
+    @std.Json(rename: "Round") round: u64
+    @std.Json(rename: "Bytes") bytes: u64
+    @std.Json(rename: "ReadyMs") ready: f64
+    @std.Json(rename: "WorkingSet") working_set: u64
+    @std.Json(rename: "PeakWorkingSet") peak: u64
+    @std.Json(rename: "InitialPrivate") first: u64
+    @std.Json(rename: "MidPrivate") mid: u64
+    @std.Json(rename: "PrivateBytes") last: u64
+    @std.Json(rename: "Threads") threads: u64
+    @std.Json(rename: "SettlingCpuMs") settling_cpu: f64
+    @std.Json(rename: "SettlingMs") settling: f64
+    @std.Json(rename: "CpuMs") cpu: f64
+    @std.Json(rename: "IntervalMs") interval: f64
+    @std.Json(rename: "Message") message: str
+}
+
+struct Trial {
+    label: str, round: u64, seconds: u64, bytes: u64
+}
+
+fn observe_engine(t: Trial, mut child: std.sys.IoChild, dir: str, start: u64) -> str needs {
+    Metrics, std.sys.Fs, std.sys.Clock, std.sys.Process
+} fails { std.sys.IoError } {
+    let pid = child.pid()
+    let status = "$dir/status.json"
+    let text = peek(status)
+    // The writer on Windows can still have the file open.
+    while text == "" {
+        running(mut child,"engine")?
+        ensure(std.perf.now_ns()-start < 15*SECOND,"No engine status after 15 seconds")?
+        sleep_ms(1)
+        text = peek(status)
+    }
+    let ready = ms(std.perf.now_ns()-start)
+    let .Ok(row) = try std.json.decode<Report>(text) else { fail problem("Invalid engine status") }
+    ensure(row.message.contains("disconnected"),"Unexpected route: ${row.message}")?
+    let first = sample_process(pid)?
+    let settling_start = std.perf.now_ns()
+    sleep_ms(2000)
+    let initial = sample_process(pid)?
+    let begin = std.perf.now_ns()
+    let half = first.private_bytes
+    let steps = if (std.os.target() is .Windows) { t.seconds } else { t.seconds*2 }
+    for i in 0..steps {
+        touch("$dir/observe")?
+        sleep_ms(if (std.os.target() is .Windows) { 1000 } else { 500 })
+        if (std.os.target() is .Windows) && i+1 == steps/2 { half = sample_process(pid)?.private_bytes }
+    }
+    let final = sample_process(pid)?
+    let interval = ms(std.perf.now_ns()-begin)
+    running(mut child,"engine")?
+    ensure(report(dir).message == row.message && final.cpu_ms >= initial.cpu_ms && initial.cpu_ms >= first.cpu_ms,
+        "Engine changed state")?
+    let settling = ms(begin-settling_start)
+    let settling_cpu = initial.cpu_ms-first.cpu_ms
+    let cpu = final.cpu_ms-initial.cpu_ms
+    if (std.os.target() is .Windows) {
+        let data = WindowsSample { build: t.label.clone(), round: t.round, bytes: t.bytes, ready: ready,
+            working_set: final.working_set, peak: final.peak, first: first.private_bytes, mid: half,
+            last: final.private_bytes, threads: thread_count(pid)?, settling_cpu: settling_cpu,
+            settling: settling, cpu: cpu, interval: interval, message: row.message.clone() }
+        return std.json.encode(data)
+    }
+    std.json.encode(MacSample { build: if t.label == "Reference" { "reference" } else { "candidate" },
+        round: t.round, ready_ms: ready, rss_kib: final.working_set/1024,
+        settling_cpu_ms: settling_cpu, settling_ms: settling, cpu_ms: cpu, interval_ms: interval })
+}
+
+fn engine_trial(exe: str, trial: Trial) -> str needs {
+    Metrics, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let home = scratch(std.sys.temp_dir())?
+    defer discard_tree(home)
+    let p = profile(std.sys.Fs.resolve(home)?)?
+    let config = if (std.os.target() is .Windows) { windows_offline() } else {
+        r#"{"input":"coreaudio:orvia-test-missing-input","output":"coreaudio:orvia-test-missing-output","check_updates_automatically":false}"#
+    }
+    std.sys.Fs.write_atomic("${p.dir}/settings.json",config)?
+    touch("${p.dir}/observe")?
+    let cmd = p.env.command([exe.clone()])
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let begin = std.perf.now_ns()
+    let child = spawn(cmd)?
+    defer child.abort()
+    let row = try observe_engine(trial,mut child,p.dir,begin)
+    touch("${p.dir}/stop-engine-${child.pid()}")?
+    let stopped = try wait_exit(mut child,10,"engine")
+    let result = row?
+    stopped?
+    move result
+}
+
+fn bench_engine(rest: [str]) needs {
+    Metrics, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let args = Args.parse(rest,[],["--rounds","--seconds","--output"])?
+    args.count(2,"bench-engine REFERENCE CANDIDATE [--rounds N] [--seconds N] [--output JSON]")?
+    ensure((std.os.target() is .Windows) || std.os.target() is .MacOs,"Engine benchmark requires Windows or macOS")?
+    let rounds = number(args.get("--rounds","10"))?
+    let seconds = number(args.get("--seconds","10"))?
+    ensure(rounds >= 1 && rounds <= 100 && seconds >= 1 && seconds <= 120,"Expected 1–100 rounds of 1–120 seconds")?
+    let programs = [std.sys.Fs.resolve(args.positional[0])?,std.sys.Fs.resolve(args.positional[1])?]
+    let results = Vec.new<str>()
+    for round in 0..rounds+1 {
+        for j in 0..2 {
+            let i = if round%2 == 0 { 1-j } else { j }
+            let label = if i == 0 { "Reference" } else { "Candidate" }
+            let trial = Trial { label: label, round: round, seconds: if round == 0 { 1 } else { seconds },
+                bytes: std.sys.Fs.stat(programs[i])?.len }
+            let row = engine_trial(programs[i],trial)?
+            if round > 0 { line(row)?; results.push(move row) }
+        }
+    }
+    if args.has("--output") {
+        std.sys.Fs.write_atomic(args.get("--output",""),"[\n${std.text.join(results,",\n")}\n]\n")?
+    }
+}
+
+test "Darwin ps reports minutes, fractional seconds and resident KiB" {
+    let .Ok(sample) = try darwin_usage("  2:02.15   1000\n") else { assert(false); return }
+    assert(sample.cpu_ms == 122150.0)
+    assert(sample.working_set == 1024000)
+    assert((try darwin_usage("bad input")) is .Err(_))
+}

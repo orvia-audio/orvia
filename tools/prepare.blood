@@ -1,0 +1,85 @@
+namespace tooling
+
+// Downloads and temporary build trees live below a directory we just
+// created exclusively. A failed verification never replaces the cache.
+fn scratch(parent: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent)?
+    let name = "$parent/orvia-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(name,448)?
+    move name
+}
+
+fn discard_tree(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Could not remove temporary directory $path ($kind)")
+    }
+}
+
+fn fetch(url: str, expected: str, dest: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dest)? && digest(std.sys.Fs.read(dest)?) == expected { return }
+    let dir = scratch("target")?
+    defer discard_tree(dir)
+    let file = "$dir/payload"
+    run(["curl","--proto","=https","--fail","--silent","--show-error","--location",
+        "--retry","2","--retry-connrefused","--max-time","90","--output",file.clone(),url.clone()])?
+    let data = std.sys.Fs.read(file)?
+    if digest(data) != expected { fail problem("Digest mismatch for $url") }
+    std.sys.Fs.write_atomic(dest,data)?
+}
+
+fn apple_header(source: str) -> str fails { std.sys.IoError } {
+    // Even a zero period requests a write to the shared Core Audio device.
+    // Keep the subsequent read of the device's actual period.
+    let setter = "((ma_AudioObjectSetPropertyData_proc)pContext->coreaudio.AudioObjectSetPropertyData)(deviceObjectID, &propAddress, 0, NULL, sizeof(chosenBufferSizeInFrames), &chosenBufferSizeInFrames);"
+    if std.text.split(source,setter).len() != 2 {
+        fail problem("Review the shared Core Audio buffer size in the new miniaudio header")
+    }
+    let header = "#define ORVIA_PRESERVE_COREAUDIO_PERIOD 1\n"
+    header.push(std.text.replace(source,setter,"/* Orvia: preserve the device's current buffer size. */"))
+    move header
+}
+
+fn prepare_audio(apple: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let source = "target/native/miniaudio.h"
+    let header = "platform/vendor/miniaudio.h"
+    std.sys.Fs.make_dir_all("platform/vendor")?
+    std.sys.Fs.make_dir_all("target/native")?
+    fetch("https://raw.githubusercontent.com/mackron/miniaudio/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/miniaudio.h",
+        "6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e",if apple { source } else { header })?
+    if apple {
+        let result = apple_header(read(source)?)?
+        if !std.sys.Fs.exists(header)? || read(header)? != result {
+            std.sys.Fs.write_atomic(header,result)?
+        }
+    }
+}
+
+fn prepare(rest: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = Args.parse(rest,["--wgpu","--miniaudio"],[])?
+    args.count(0,"prepare [--wgpu] [--miniaudio]")?
+    let apple = std.os.macos() || args.has("--miniaudio")
+    if apple || std.os.windows() { prepare_audio(apple)? }
+    if args.has("--wgpu") {
+        let archive = "target/wgpu-linux-x86_64-release.zip"
+        fetch("https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip",
+            "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a",archive)?
+        let .Ok(zipfile) = try zip.Archive.from_bytes(std.sys.Fs.read(archive)?) else {
+            fail problem("Cannot read $archive")
+        }
+        std.sys.Fs.make_dir_all("target/wgpu/include/webgpu")?
+        std.sys.Fs.make_dir_all("target/wgpu/static/lib")?
+        for name in ["include/webgpu/webgpu.h","include/webgpu/wgpu.h","lib/libwgpu_native.a"] {
+            let dest = if name.starts_with("lib/") { "target/wgpu/static" } else { "target/wgpu" }
+            let .Ok(data) = try zipfile.bytes(name,zip.Options.default()) else {
+                fail problem("Cannot extract $name from $archive")
+            }
+            std.sys.Fs.write_atomic("$dest/$name",data)?
+        }
+    }
+}
+
+test "a changed Core Audio setter requires explicit review" {
+    assert (try apple_header("unrecognized source")) is .Err(_)
+}

@@ -1,4 +1,4 @@
-// Miniaudio 0.11.26 is pinned by tools/prepare.py. Use only the native
+// Miniaudio 0.11.26 is pinned by tools/prepare.blood. Use only the native
 // backend, with explicit IDs. Never allow a null-device or speaker fallback.
 #include "audio.h"
 #define MA_NO_DECODING
@@ -16,7 +16,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "vendor/miniaudio.h"
 #if defined(__APPLE__) && !defined(ORVIA_PRESERVE_COREAUDIO_PERIOD)
-#error "Run python3 tools/prepare.py to prepare the macOS audio backend"
+#error "Run target/orvia-tools prepare for the macOS audio backend"
 #endif
 
 #ifndef _WIN32

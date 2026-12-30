@@ -1,0 +1,81 @@
+namespace tooling
+
+fn signal_child(pid: u32, signal: i32) needs { std.sys.Process } fails { std.sys.IoError } {
+    ensure(pid > 1,"Invalid child process id")?
+    if (try std.sys.Process.kill(pid.to_u64(),signal)) is .Err(_) {
+        fail problem("Cannot send signal $signal to test process $pid")
+    }
+}
+
+// Use the installed receiver, with one mono sender at the graph's rate.
+// Validate both the displayed spectrum and samples captured on the cable.
+fn record_tone(g: Graph, rate: u64) -> f64 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    let file = "${g.work}/recording.raw"
+    let source = "${g.work}/tone.raw"
+    std.sys.Fs.write_atomic(source,pcm16(440,8000.0,rate,2))?
+    let recorder = g.record("orvia_microphone",file,false)?
+    defer recorder.abort()
+    sleep_ms(500)
+    touch("${g.dir}/observe-spectrum")?
+    remove("${g.dir}/observe")?
+    let player = g.play("test_input",source,rate,false)?
+    defer player.abort()
+    g.observe("tone",4)?
+    wait_exit(mut player,5,"pacat")?
+    sleep_ms(500)
+    running(mut recorder,"receiver")?
+    signal_child(recorder.pid(),2)?
+    ensure(recorder.wait_within(5*SECOND)? is .Some(_),"Receiver did not stop")?
+    let data = std.sys.Fs.read(file)?
+    let amplitude = loudest(data,true)?
+    ensure(amplitude > 3000.0 && amplitude < 11000.0,"440 Hz amplitude $amplitude in ${data.len()/2} samples")?
+    amplitude
+}
+
+fn linux_route(rest: [str]) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let args = Args.parse(rest,["--resample"],[])?
+    args.count(0,"test-route [--resample]")?
+    let rate = if args.has("--resample") { 44100u64 } else { 48000u64 }
+    let work = scratch(std.sys.temp_dir())?
+    defer discard_tree(work)
+    let g = graph(work)?
+    let dir = g.dir
+    touch("$dir/observe")?
+    // Unconfigured engines must wait for device selection even before a
+    // sound server exists.
+    let engine = g.env.start(["orvia-engine"])?
+    defer stop_child(move engine)
+    let deadline = Deadline.after(10)
+    while report(dir).message != "Choose a virtual output in microphone settings" {
+        running(mut engine,"engine")?
+        deadline.again("Expected device selection prompt")?
+    }
+    let servers = g.start(rate)?
+    defer servers.stop()
+    ensure(g.device("sinks","orvia_output")?.description == "Orvia Output","Unexpected sink name")?
+    ensure(g.device("sources","orvia_microphone")?.description == "Orvia Microphone","Unexpected source name")?
+    let mic = g.microphone(false)?
+    let phones = g.headphones()?
+    std.sys.Fs.write_atomic("$dir/settings.json",r#"{"input":"pulseaudio:test_microphone","output":"pulseaudio:orvia_output","gain_percent":100,"suppress_noise":false,"monitor":"pulseaudio:test_headphones","check_updates_automatically":false}"#)?
+    touch("$dir/observe")?
+    g.stream(mut engine)?
+    let amplitude = record_tone(g,rate)?
+    if rate == 44100 {
+        ensure(g.run(["pw-metadata","-n","settings","0","clock.rate"])?.contains("44100"),"Graph did not use 44100 Hz")?
+        g.stop_engine(mut engine)?
+    } else {
+        check_heartbeat(g)?
+        check_mixer_controls(g)?
+        let audio = audition(g)?
+        let second = mic_buttons(g,audio)?
+        check_suppression(g,audio,second)?
+        check_tone_setup(g,audio,second)?
+        recovery(g,audio,mic,phones)?
+        check_default_input(g,mut engine,servers.pulse.pid())?
+    }
+    line("$rate Hz mono to 48000 Hz receiver, 440 Hz amplitude ${two_digits(amplitude)}")?
+}

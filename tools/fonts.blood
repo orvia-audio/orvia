@@ -1,0 +1,61 @@
+namespace tooling
+
+fn set_be(mut data: Vec<u8>, pos: u64, v: u32) {
+    data[pos] = (v >> 24).to_u8()
+    data[pos+1] = ((v >> 16) & 255).to_u8()
+    data[pos+2] = ((v >> 8) & 255).to_u8()
+    data[pos+3] = (v & 255).to_u8()
+}
+
+// Keep only face zero of the pinned Noto CJK collection. Table offsets
+// are file-relative, so rebase them and update head.checksumAdjustment
+// for the standalone OpenType file. The glyph and hinting data stay intact.
+fn first_face(ttc: [u8]) -> Vec<u8> fails { std.sys.IoError } {
+    ensure(ttc.len() >= 16 && std.bytes.load_u32_be(ttc,0) == 0x74746366
+        && std.bytes.load_u32_be(ttc,8) > 0,"Expected a TrueType collection")?
+    let base = std.bytes.load_u32_be(ttc,12).to_u64()
+    ensure(base+12 <= ttc.len() && std.bytes.load_u32_be(ttc,base) == 0x4f54544f,"Expected an OpenType face")?
+    let count = std.bytes.load_u16_be(ttc,base+4).to_u64()
+    let end = base+12+count*16
+    ensure(end <= ttc.len(),"Truncated OpenType directory")?
+    let output = Vec.with_capacity<u8>(ttc.len())
+    output.push_bytes(ttc[base..end])
+    let adjustment = 0u64
+    for i in 0..count {
+        let record = 12+i*16
+        let at = std.bytes.load_u32_be(ttc,base+record+8).to_u64()
+        let size = std.bytes.load_u32_be(ttc,base+record+12).to_u64()
+        ensure(at+size <= ttc.len() && output.len()+size <= ttc.len(),"Invalid OpenType table")?
+        if std.bytes.load_u32_be(ttc,base+record) == 0x68656164 {
+            ensure(size >= 12 && adjustment == 0,"Invalid OpenType head")?
+            adjustment = output.len()+8
+        }
+        let offset = output.len().to_u32()
+        set_be(mut output,record+8,offset)
+        output.push_bytes(ttc[at..at+size])
+        while output.len()%4 != 0 { output.push(0) }
+    }
+    ensure(adjustment != 0,"Missing OpenType head")?
+    set_be(mut output,adjustment,0)
+    let checksum = 0u32
+    for i in 0..output.len()/4 { checksum = checksum.wrapping_add(std.bytes.load_u32_be(output,4*i)) }
+    set_be(mut output,adjustment,0xb1b0afbau32.wrapping_sub(checksum))
+    move output
+}
+
+fn snapshot_fonts(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/fonts")?
+    for weight in ["Regular","Bold"] {
+        let name = "NotoSansCJKjp-$weight"
+        let path = "$dir/fonts/$name.otf"
+        let bytes = std.sys.Fs.read("/usr/share/fonts/opentype/noto/NotoSansCJK-$weight.ttc")?
+        std.sys.Fs.write_atomic(path,first_face(bytes)?)?
+        let face = capture(command(["fc-query","--format=%{postscriptname}",path.clone()]))?
+        ensure(face == name,"Unexpected Japanese face '$face' in $path")?
+    }
+}
+
+test "reject incomplete font collections before reading offsets" {
+    assert (try first_face("ttcf")) is .Err(_)
+    assert (try first_face("ttcf00000000junk")) is .Err(_)
+}

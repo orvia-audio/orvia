@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.25"
-    members: ["mix", "bench", "platform", "engine", "mixer"]
+    members: ["mix", "bench", "platform", "engine", "mixer", "tools"]
 }

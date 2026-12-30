@@ -1,0 +1,244 @@
+namespace tooling
+
+priv const BASELINES: str = "tests/ui/snapshots"
+priv const SNAPSHOTS: str = "target/ui-snapshots"
+
+fn scenes() -> Vec<str> {
+    [
+        "adjust-analyzing","adjust-failed","adjust-measuring","adjust-opening","adjust-preview",
+        "adjust-read","adjust-ready","adjust-recording","adjust-restoring","adjust-room",
+        "devices","devices-picker","mic","mic-error","mic-offline",
+        "mic-playing","mic-recorded","mic-recording","mic-standalone","mixer",
+        "mixer-bypass","mixer-full","mixer-spectrum","mixer-spectrum-inspect","mixer-spectrum-silent",
+        "preferences","preferences-available","preferences-checking","preferences-current","preferences-error",
+        "preferences-mismatch","preferences-restarting","preferences-waiting","tone-analyzing","tone-failed",
+        "tone-measuring","tone-opening","tone-playing","tone-read","tone-ready",
+        "tone-room","tone-setup"
+    ]
+}
+
+fn check_baselines(path: str, prefix: str, expected: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !exists(path) { return }
+    for item in std.sys.Fs.list(path)? {
+        let relative = "$prefix${item.name}"
+        if item.kind is .Dir {
+            check_baselines("$path/${item.name}","$relative/",expected)?
+        } else if relative.ends_with(".png") && !one_of(relative,expected) {
+            fail problem("Remove obsolete baseline $relative")
+        }
+    }
+}
+
+fn save_image(img: image.Image, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(png) = try image.png_encode(img) else { fail problem("Cannot encode $path") }
+    std.sys.Fs.write_atomic(path,png)?
+}
+
+fn read_image(path: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(img) = try image.decode(std.sys.Fs.read(path)?,image.Caps.default()) else {
+        fail problem("Cannot decode $path")
+    }
+    move img
+}
+
+fn rgb(img: image.Image) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(img.pixels.len()/4*3)
+    for i in 0..img.pixels.len()/4 {
+        data.push(img.pixels[4*i])
+        data.push(img.pixels[4*i+1])
+        data.push(img.pixels[4*i+2])
+    }
+    move data
+}
+
+fn painted(img: image.Image) -> bool {
+    let colors = Vec.new<u32>()
+    for i in 0..img.pixels.len()/4 {
+        let color = std.bytes.load_u32_le(img.pixels,i*4) & 0xffffff
+        let found = for c in colors { if c == color { break true } } else { false }
+        if !found {
+            colors.push(color)
+            if colors.len() > 64 { return true }
+        }
+    }
+    false
+}
+
+fn compare_image(img: image.Image, name: str, rounding: Vec<str>) -> bool needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let path = "$BASELINES/$name"
+    if !exists(path) { line("Missing baseline: $name")?; return false }
+    let old = read_image(path)?
+    if old.w == img.w && old.h == img.h {
+        let expected = rgb(old)
+        let actual = rgb(img)
+        if expected == actual { return true }
+        let rounded = true
+        let overlay = Vec.with_capacity<u8>(img.pixels.len())
+        for i in 0..actual.len()/3 {
+            let changed = false
+            for c in 0..3 {
+                let j = 3*i+c
+                let d = actual[j].to_i32()-expected[j].to_i32()
+                if d != 0 { changed = true }
+                if d < -1 || d > 1 { rounded = false }
+            }
+            if changed {
+                overlay.push_bytes([255u8,0,105,255])
+            } else {
+                let gray = (actual[i*3].to_u32()*19595+actual[i*3+1].to_u32()*38470
+                    +actual[i*3+2].to_u32()*7471+32768)/65536
+                let g = gray.to_u8()
+                overlay.push_bytes([g,g,g,255])
+            }
+        }
+        // A one-level difference is acceptable only for an exact pair of
+        // previously reviewed RGB buffers and the corresponding scene.
+        if rounded {
+            expected.push_bytes(actual)
+            let pair = "${digest(expected)} $name"
+            if one_of(pair,rounding) { return true }
+            line("Unrecognized rounding: $pair")?
+        }
+        save_image(image.Image { w: img.w, h: img.h, pixels: overlay },"$SNAPSHOTS/diff/$name")?
+    }
+    save_image(old,"$SNAPSHOTS/expected/$name")?
+    line("Changed: $name")?
+    false
+}
+
+fn capture_frame(mut child: std.sys.IoChild, dir: str, scene: str) -> image.Image needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let previous = Vec.new<u8>()
+    let since = 0u64
+    let deadline = Deadline.after(60)
+    let file = "$dir/window.png"
+    while std.perf.now_ns() < deadline.at {
+        running(mut child,scene)?
+        let search = command(["xdotool","search","--onlyvisible","--name","^Orvia snapshot$"])
+        search.timeout_ns = 10*SECOND
+        let result = std.sys.Process.run_status(search)?
+        let ids = std.text.split_whitespace(result.stdout)
+        if ids.len() > 0 {
+            let grab = command(["import","-window",ids[ids.len()-1].clone(),"-depth","8","PNG24:$file"])
+            grab.timeout_ns = 10*SECOND
+            let _ = capture(grab)?
+            let frame = read_image(file)?
+            let height = if scene == "mixer-full" { 900u32 } else { 610u32 }
+            ensure(frame.w == 830 && frame.h == height,"$scene has size ${frame.w} × ${frame.h}")?
+            if painted(frame) {
+                if frame.pixels == previous {
+                    if std.perf.now_ns()-since >= 600000000 { return move frame }
+                } else {
+                    previous = move frame.pixels
+                    since = std.perf.now_ns()
+                }
+            }
+        }
+        sleep_ms(100)
+    }
+    std.sys.Fs.make_dir_all("$SNAPSHOTS/diagnostics")?
+    if (try run(["import","-window","root","$SNAPSHOTS/diagnostics/$scene.png"])) is .Err(_) {
+        std.sys.Stdio.eprintln("Could not save the root window")
+    }
+    if (try run(["xwininfo","-root","-tree"])) is .Err(_) { std.sys.Stdio.eprintln("Could not list windows") }
+    fail problem("Window for $scene did not settle")
+}
+
+struct Scene { name: str, language: str, cpu: str = "avx" }
+
+fn snapshot(env: Environment, exe: str, dir: str, scene: Scene) -> image.Image needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let local = Environment { vars: env.vars.clone() }
+    local.set("ORVIA_SNAPSHOT_SCENE",scene.name)
+    local.set("ORVIA_SNAPSHOT_LANGUAGE",scene.language)
+    local.set("GALLIUM_OVERRIDE_CPU_CAPS",scene.cpu)
+    let cmd = local.command([exe.clone()])
+    std.sys.in_dir(mut cmd,dir)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let child = spawn(cmd)?
+    defer child.abort()
+    let result = try capture_frame(mut child,dir,scene.name)
+    terminate(mut child)?
+    result?
+}
+
+fn render_scenes(dir: str, update: bool) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let drivers = "/usr/share/vulkan/icd.d"
+    let vulkan = ""
+    for f in std.sys.Fs.list(drivers)? {
+        if f.name.starts_with("lvp_icd") && f.name.ends_with(".json") {
+            ensure(vulkan == "","Expected one software Vulkan driver")?
+            vulkan = "$drivers/${f.name}"
+        }
+    }
+    ensure(vulkan != "","Missing software Vulkan driver")?
+    let expected = Vec.new<str>()
+    let names = scenes()
+    for lang in ["en","ja"] {
+        for scene in names { expected.push("$lang/$scene.png") }
+        for kind in ["actual","expected","diff"] { std.sys.Fs.make_dir_all("$SNAPSHOTS/$kind/$lang")? }
+        if update { std.sys.Fs.make_dir_all("$BASELINES/$lang")? }
+    }
+    check_baselines(BASELINES,"",expected)?
+    let rounding = std.text.lines(read("tests/ui/rounding.sha256")?)
+    let exe = std.sys.Fs.resolve("target/orvia-snapshot")?
+    let env = Environment {}
+    for pair in Environment.current().vars {
+        if !pair.starts_with("WAYLAND_DISPLAY=") { env.vars.push(pair.clone()) }
+    }
+    env.set("FONTCONFIG_FILE",std.sys.Fs.resolve("tests/ui/fonts.conf")?)
+    env.set("VK_DRIVER_FILES",vulkan)
+    env.set("LP_NATIVE_VECTOR_WIDTH","128")
+    env.set("XDG_DATA_HOME",dir)
+    env.set("XDG_RUNTIME_DIR",dir)
+    env.set("XDG_CACHE_HOME",dir)
+    env.set("XDG_SESSION_TYPE","x11")
+    env.set("LANG","C.UTF-8")
+    env.set("LC_ALL","C.UTF-8")
+    snapshot_fonts(dir)?
+    run(["xdotool","mousemove","0","0"])?
+    // A blank window on CPUs without half conversions must fail as well.
+    let _ = snapshot(env,exe,dir,Scene { name: "mixer", language: "en", cpu: "sse2" })?
+    let failures = 0u64
+    for lang in ["en","ja"] {
+        for scene in names {
+            let file = "$lang/$scene.png"
+            let img = snapshot(env,exe,dir,Scene { name: scene.clone(), language: lang.clone() })?
+            save_image(img,"$SNAPSHOTS/actual/$file")?
+            if update { save_image(img,"$BASELINES/$file")? }
+            else if !compare_image(img,file,rounding)? { failures = failures+1 }
+        }
+    }
+    if failures > 0 { fail problem("$failures of ${expected.len()} snapshots differ") }
+    let action = if update { "updated" } else { "matched" }
+    line("${expected.len()} snapshots $action")?
+}
+
+fn snapshots(rest: [str]) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let args = Args.parse(rest,["--update"],[])?
+    args.count(0,"snapshots [--update]")?
+    compile(["linux-snapshots"])?
+    let dir = scratch(std.sys.temp_dir())?
+    defer discard_tree(dir)
+    let manager = Environment.current().start(["openbox","--sm-disable"])?
+    defer manager.abort()
+    let result = try {
+        let deadline = Deadline.after(10)
+        while !capture(command(["xprop","-root","_NET_SUPPORTING_WM_CHECK"]))?.contains("window id #") {
+            running(mut manager,"Openbox")?
+            deadline.again("Openbox did not acquire the display")?
+        }
+        render_scenes(dir,args.has("--update"))?
+    }
+    terminate(mut manager)?
+    if result is .Err(e) { fail e }
+}

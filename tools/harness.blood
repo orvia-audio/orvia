@@ -1,0 +1,169 @@
+namespace tooling
+
+const SECOND: u64 = 1000000000
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64()*1000000 })
+}
+
+@derive(Copy)
+struct Deadline { at: u64 }
+
+fn Deadline.after(seconds: u64) -> Deadline {
+    Deadline { at: std.perf.now_ns()+seconds*SECOND }
+}
+
+fn Deadline.again(d: Deadline, message: str) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.perf.now_ns() >= d.at { fail problem(message) }
+    sleep_ms(50)
+}
+
+fn ensure(ok: bool, message: str) fails { std.sys.IoError } {
+    if !ok { fail problem(message) }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// Status files can be replaced between lookup and read. Use a deadline
+// whenever a test is waiting for the next complete snapshot.
+fn peek(path: str) -> str needs { std.sys.Fs } { read(path) ?? "" }
+
+fn touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if exists(path) { std.sys.Fs.set_times(path,.Omit,.Now)? }
+    else { std.sys.write_text(path,"")? }
+}
+
+fn remove(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind,path)
+    }
+}
+
+fn wait_file(path: str, present: bool, message: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = Deadline.after(25)
+    while exists(path) != present { deadline.again(message)? }
+}
+
+fn wait_release(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // The old engine can write its last log record before closing the tray
+    // and releasing engine.lock. A second process would exit as a duplicate.
+    let deadline = Deadline.after(25)
+    let lock = std.sys.Fs.open("$dir/engine.lock",.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    loop {
+        try { std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?; return } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => deadline.again("Engine still owns the lock after shutdown")?
+            std.sys.IoError { kind: .Other { code: 33 }, .. } => deadline.again("Engine still owns the lock after shutdown")?
+            std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
+        }
+    }
+}
+
+struct Environment { vars: Vec<str> = Vec.new() }
+
+fn Environment.current() -> Environment needs { std.sys.Env } {
+    let env = Environment {}
+    for (key,value) in std.sys.Env.vars() { env.vars.push("$key=$value") }
+    move env
+}
+
+fn Environment.set(mut env: Environment, key: str, value: str) {
+    for i in 0..env.vars.len() {
+        let .Ok(entry) = try std.text.split_once(env.vars[i],"=") else { continue }
+        if entry.before == key || (std.os.windows() && std.text.eq_ignore_ascii_case(key,entry.before)) {
+            env.vars[i] = "$key=$value"
+            return
+        }
+    }
+    env.vars.push("$key=$value")
+}
+
+fn Environment.command(env: Environment, argv: [str]) -> std.sys.Command {
+    let cmd = command(argv)
+    cmd.env = .Some(env.vars.clone())
+    move cmd
+}
+
+fn Environment.output(env: Environment, argv: [str], seconds: u64) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = env.command(argv)
+    cmd.timeout_ns = seconds*SECOND
+    capture(cmd)?
+}
+
+fn spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = cmd.stdout.clone()
+    options.stderr = cmd.stderr.clone()
+    std.sys.spawn_io(cmd,options)?
+}
+
+fn Environment.start(env: Environment, argv: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = env.command(argv)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    spawn(cmd)?
+}
+
+fn terminate(mut child: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError } {
+    if child.try_wait()? is .Some(_) { return }
+    let pid = child.pid()
+    if pid == 0 { return }
+    if (try std.sys.Process.kill(pid.to_u64(),15)) is .Err(_) && child.try_wait()? is .None {
+        fail problem("Could not terminate child process $pid")
+    }
+    if child.wait_within(10*SECOND)? is .None { fail problem("Child process $pid did not exit") }
+}
+
+fn wait_exit(mut child: std.sys.IoChild, seconds: u64, name: str) fails { std.sys.IoError } {
+    let .Some(status) = child.wait_within(seconds*SECOND)? else { fail problem("Timed out stopping $name") }
+    if !(status is .Code { code: 0 }) { fail problem("$name exited with $status") }
+}
+
+fn running(mut child: std.sys.IoChild, name: str) fails { std.sys.IoError } {
+    if child.try_wait()? is .Some(status) { fail problem("$name exited early with $status") }
+}
+
+struct Profile { env: Environment, dir: str, pid_file: str }
+
+fn profile(home: str) -> Profile needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let env = Environment.current()
+    let dir = match std.os.target() {
+        .Windows => { env.set("LOCALAPPDATA",home); "$home/Orvia" }
+        .MacOs => { env.set("HOME",home); "$home/Library/Application Support/Orvia" }
+        _ => { env.set("XDG_DATA_HOME",home); "$home/orvia" }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let pid_file = if std.os.windows() { "$dir/engine.pid" } else { "$dir/engine.lock" }
+    Profile { env, dir, pid_file }
+}
+
+fn Profile.pid(p: Profile) -> u32 needs { std.sys.Fs } {
+    let pid = std.text.parse_u64(std.text.trim(peek(p.pid_file))) ?? 0
+    if pid > 4294967295 { 0 } else { pid.to_u32() }
+}
+
+fn Profile.stop_engine(p: Profile) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let pid = p.pid()
+    if pid != 0 { touch("${p.dir}/stop-engine-$pid")? }
+    wait_file("${p.dir}/status.json",false,"Engine did not stop")?
+    wait_release(p.dir)?
+}
+
+@derive(std.Json)
+struct Report {
+    version: str = ""
+    window_observers: bool = false
+    message: str = ""
+}
+
+fn report(dir: str) -> Report needs { std.sys.Fs } {
+    std.json.decode<Report>(peek("$dir/status.json")) ?? Report {}
+}
+
+fn windows_offline() -> str {
+    r#"{"input":"wasapi:{0.0.1.00000000}.{00000000-0000-0000-0000-000000000098}","output":"wasapi:{0.0.0.00000000}.{00000000-0000-0000-0000-000000000099}","check_updates_automatically":false}"#
+}

@@ -38,8 +38,9 @@ jobs:
             libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev \
             libfreetype6-dev libharfbuzz-dev libvulkan-dev libpulse-dev libcurl4-openssl-dev \
             pipewire-pulse wireplumber pulseaudio-utils espeak-ng ffmpeg xvfb xauth xdotool mesa-vulkan-drivers \
-            fonts-dejavu-core fonts-noto-cjk python3-gi python3-pil python3-fonttools openbox imagemagick x11-utils dbus-x11
-          python3 tools/prepare.py --compiler --wgpu
+            fonts-dejavu-core fonts-noto-cjk openbox imagemagick x11-utils dbus-x11
+          BLOOD_CC=clang-20 node tools/bootstrap.mjs
+          target/orvia-tools prepare --wgpu
           sudo install -d /usr/local/include/webgpu
           sudo install -m644 target/wgpu/include/webgpu/*.h /usr/local/include/webgpu/
           echo "$PWD/target/blood" >> "$GITHUB_PATH"
@@ -48,9 +49,8 @@ jobs:
           echo "LIBRARY_PATH=$LIBRARY_PATH" >> "$GITHUB_ENV"
       - name: Check Blood packages and native tests
         run: |
-          blood pkg fetch
-          blood --frozen lint mix desktop engine orvia measure
-          blood --frozen test mix desktop engine orvia --release --engine native
+          blood --frozen lint mix desktop engine orvia measure tooling
+          blood --frozen test mix desktop engine orvia tooling --release --engine native
           clang-20 -std=c23 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
             -fno-omit-frame-pointer tests/transport.c -pthread -lm -o target/transport
           UBSAN_OPTIONS=halt_on_error=1 target/transport
@@ -59,7 +59,7 @@ jobs:
       - name: Check filter output against the listening samples
         run: |
           blood --frozen build measure.main --opt 3 -o target/measure
-          python3 bench/compare.py target/measure --verify --rounds 0
+          target/orvia-tools compare target/measure --verify --rounds 0
       - name: Compare desktop UI snapshots
         run: sh tests/ui/run.sh
       - name: Upload changed UI snapshots
@@ -73,10 +73,10 @@ jobs:
         run: |
           bash installer/desktop.sh
           sudo apt-get install -y ./dist/*.deb
-          xvfb-run -a dbus-run-session -- python3 tests/launch.py /usr/bin/orvia
-          xvfb-run -a dbus-run-session -- python3 installer/linux/test-tray.py /usr/bin/orvia-engine
-          xvfb-run -a dbus-run-session -- python3 installer/linux/test-route.py --resample
-          xvfb-run -a dbus-run-session -- python3 installer/linux/test-route.py
+          xvfb-run -a dbus-run-session -- target/orvia-tools launch /usr/bin/orvia
+          xvfb-run -a dbus-run-session -- target/orvia-tools test-tray /usr/bin/orvia-engine
+          xvfb-run -a dbus-run-session -- target/orvia-tools test-route --resample
+          xvfb-run -a dbus-run-session -- target/orvia-tools test-route
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Orvia-Linux-X64
@@ -94,15 +94,18 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Generate macOS IR with the pinned compiler
         run: |
-          if ! command -v clang-20; then
+          if ! command -v clang-20 || ! pkg-config --exists gio-2.0; then
             sudo apt-get update -qq
-            sudo apt-get install -y clang-20
+            sudo apt-get install -y clang-20 libglib2.0-dev
           fi
-          python3 tools/prepare.py --compiler --miniaudio
+          node tools/bootstrap.mjs
+          target/orvia-tools prepare --miniaudio
           export PATH="$PWD/target/blood:$PATH"
-          blood pkg fetch
-          python3 installer/compile.py arm64 --emit-ir
-          python3 installer/compile.py x86_64 --emit-ir
+          target/orvia-tools compile arm64 --emit-ir
+          target/orvia-tools compile x86_64 --emit-ir
+          for arch in aarch64 x86_64; do
+            blood --frozen build tooling.main --target "$arch-apple-darwin" --emit ir -o "target/apple-ir/tooling-$arch"
+          done
           tar -czf apple-ir.tar.gz -C target apple-ir
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -120,17 +123,31 @@ jobs:
       - uses: actions/download-artifact@v8.0.2
         with:
           name: macOS-IR
-      - name: Check the audio transport and macOS 13 synchronization fallback
+      - name: Link the universal Blood tooling CLI
         run: |
-          python3 tools/prepare.py
           mkdir -p target
           tar -xzf apple-ir.tar.gz -C target
+          for triple in aarch64 x86_64; do
+            arch=$triple
+            if [[ $triple == aarch64 ]]; then arch=arm64; fi
+            clang --target="$arch-apple-macosx14.4" -O2 -ffp-contract=off -Wno-override-module \
+              target/apple-ir/tooling-"$triple"/*.ll -Wl,-dead_strip -o "target/tools-$arch"
+          done
+          lipo -create target/tools-arm64 target/tools-x86_64 -output target/orvia-tools
+          lipo target/orvia-tools -verify_arch arm64 x86_64
+          target/orvia-tools prepare
+      - name: Check the audio transport
+        run: |
           clang -std=c23 -Wall -Wextra -Werror -O2 tests/transport.c -o target/transport
           target/transport
+      - name: Check macOS 13 synchronization
+        run: |
           clang -Wall -Werror -O2 -std=c23 -mmacosx-version-min=13.0 installer/macos/test-wait.c -o target/test-wait
           target/test-wait
-          python3 installer/compile.py x86_64 --from-ir --test-fallback
-          python3 tests/launch.py target/fallback/x86_64/orvia
+      - name: Link the Intel app with the macOS 13 fallback
+        run: target/orvia-tools compile x86_64 --from-ir --test-fallback
+      - name: Exercise the fallback with the Intel app
+        run: target/orvia-tools launch target/fallback/x86_64/orvia
       - name: Package and verify both architectures
         run: |
           bash installer/desktop.sh arm64 --from-ir
@@ -138,6 +155,7 @@ jobs:
       - name: Build the same native probes for every route test
         run: |
           mkdir -p target/mac-probes
+          cp target/orvia-tools target/mac-probes/
           for name in test-tone tone; do
             clang -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 -O2 -std=c23 -Wall -Wextra -Werror \
               "installer/macos/$name.c" -framework CoreAudio -framework CoreFoundation -o "target/mac-probes/$name"
@@ -200,12 +218,12 @@ jobs:
       - *probes
       - name: Run the native Blood tests on Apple silicon
         run: |
-          python3 tools/prepare.py --compiler
+          node tools/bootstrap.mjs
+          target/orvia-tools prepare
           export PATH="$PWD/target/blood:$PATH"
-          blood pkg fetch
-          blood --frozen test mix desktop engine orvia --release --engine native
-          python3 installer/compile.py arm64 --test-fallback
-          python3 tests/launch.py target/fallback/arm64/orvia
+          blood --frozen test mix desktop engine orvia tooling --release --engine native
+          target/orvia-tools compile arm64 --test-fallback
+          target/orvia-tools launch target/fallback/arm64/orvia
       - &arm_image
         uses: actions/download-artifact@v8.0.2
         with:

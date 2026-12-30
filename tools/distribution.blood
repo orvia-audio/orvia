@@ -1,0 +1,114 @@
+namespace tooling
+
+// A stable release follows every snapshot in its MSI upgrade series.
+const MSI_SERIES: str = "0.11"
+
+fn decimal(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let bytes: [u8] = s
+    for c in bytes { if c < 48 || c > 57 { return false } }
+    true
+}
+
+fn release_number(version: str) -> Option<str> {
+    let parts = std.text.split(version,"-snapshot.")
+    let fields = std.text.split(parts[0],".")
+    if fields.len() != 3 || parts.len() > 2 { return .None }
+    for field in fields { if !decimal(field) { return .None } }
+    if parts.len() == 1 { return .Some("") }
+    if !decimal(parts[1]) || parts[1].starts_with("0") { return .None }
+    .Some(parts[1].clone())
+}
+
+fn product_version(version: str, series: str) -> str fails { std.sys.IoError } {
+    let fields = std.text.split(series,".")
+    if fields.len() != 2 { fail problem("Invalid MSI series '$series'") }
+    for field in fields {
+        if !decimal(field) || field.len() > 3 || (field.len() > 1 && field.starts_with("0")) || number(field)? > 255 {
+            fail problem("Invalid MSI series '$series'")
+        }
+    }
+    let .Some(snapshot) = release_number(version) else { fail problem("Invalid release '$version'") }
+    let build = if snapshot == "" { 65535u64 } else {
+        let n = number(snapshot)?
+        if n >= 65535 { fail problem("The snapshot number must be between 1 and 65534") }
+        n
+    }
+    "$series.$build"
+}
+
+fn version() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let value = ""
+    for row in std.text.lines(read("mixer/package.blood")?) {
+        if (try std.text.strip_prefix(row,"    version: \"")) is .Ok(tail) {
+            value = std.text.strip_suffix(tail,"\"") ?? ""
+        }
+    }
+    if release_number(value) is .None { fail problem("Invalid distribution version '$value'") }
+    if !read("engine/package.blood")?.contains("version: \"$value\"")
+        || !read("platform/state.blood")?.contains("const VERSION: str = \"$value\"") {
+        fail problem("Mixer, engine and status versions must agree")
+    }
+    move value
+}
+
+fn license_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.trim(std.text.replace(read(path)?,"\r\n","\n"))
+}
+
+fn notices(release: str, lab: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["dfn3.bin","weights.rnn"] {
+        let expected = if name == "dfn3.bin" { "6f6148765e2ded639370d7ee6b4e6a39989c7900986461ac0cd826459904cd4e" }
+            else { "e6de5fbfadf7ec91d1b24d6a6ccfd0290cb4d8bf555c5eab3ce41506f67a58b1" }
+        if digest(std.sys.Fs.read("mix/model/$name")?) != expected { fail problem("Unexpected model: $name") }
+    }
+    let text = "Orvia $release"
+    for path in ["LICENSE","installer/DeepFilterNet-NOTICE.txt"] {
+        text.push("\n\n")
+        text.push(license_text(path)?)
+    }
+    text.push("\n\nTabler Icons\n\n")
+    text.push(license_text("assets/tabler/LICENSE")?)
+    let platform = if std.os.target() is .Linux { "wgpu-native" } else { "miniaudio" }
+    for name in ["DeepFilterNet","RNNoise","WebRTC","Apache-2.0","Blood",platform] {
+        text.push("\n\n${name}.txt\n\n")
+        text.push(license_text("licenses/${name}.txt")?)
+    }
+    if std.os.windows() {
+        text.push("\n\nMicrosoft Visual C++ Runtime, Copyright Microsoft Corporation. Distributed under the Visual Studio redistribution terms.")
+    }
+    if lab {
+        text.push("\n\nOrvia Audio driver\n\n")
+        text.push(license_text("driver/LICENSE")?)
+    }
+    text.push("\n")
+    if std.os.windows() { return std.text.replace(text,"\n","\r\n") }
+    move text
+}
+
+fn distribution(rest: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = Args.parse(rest,["--lab"],["--notices"])?
+    args.count(0,"version [--notices PATH] [--lab]")?
+    let release = version()?
+    if args.has("--notices") {
+        std.sys.Fs.write_atomic(args.get("--notices",""),notices(release,args.has("--lab"))?)?
+    }
+    line(release)?
+}
+
+test "MSI versions preserve upgrade order and reserve the last build for stable releases" {
+    let releases = ["0.1.0","0.1.1","0.1.2","0.1.3","0.1.4","0.1.5","0.1.6"]
+    for i in 0..releases.len() {
+        let series = "0.${4+i}"
+        assert product_version(releases[i],series)? == "${series}.65535"
+    }
+    assert product_version("0.1.7-snapshot.1",MSI_SERIES)? == "0.11.1"
+    assert product_version("0.1.7-snapshot.65534",MSI_SERIES)? == "0.11.65534"
+    assert product_version("0.1.7",MSI_SERIES)? == "0.11.65535"
+    for bad in ["0.1","0.1.0-beta.1","0.1.7-snapshot.0","0.1.7-snapshot.01","0.1.7-snapshot.65535"] {
+        assert (try product_version(bad,MSI_SERIES)) is .Err(_)
+    }
+    for bad in ["0.256","256.0","-1.0","00.2","1.2.3"] {
+        assert (try product_version("0.1.7",bad)) is .Err(_)
+    }
+}

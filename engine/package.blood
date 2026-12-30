@@ -1,7 +1,7 @@
 Package {
     name: "engine"
     entry: "engine.main"
-    version: "0.1.7"
+    version: "0.1.8"
     ffi: Ffi {
         symbols: [
             "orvia_tray_*", "GetModuleHandleW", "RegisterClassA", "GetLastError", "RegisterWindowMessageA",

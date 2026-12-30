@@ -1,7 +1,7 @@
 namespace tooling
 
 // A stable release follows every snapshot in its MSI upgrade series.
-const MSI_SERIES: str = "0.11"
+const MSI_SERIES: str = "0.12"
 
 fn decimal(s: str) -> bool {
     if s.len() == 0 { return false }
@@ -97,18 +97,18 @@ fn distribution(rest: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
 }
 
 test "MSI versions preserve upgrade order and reserve the last build for stable releases" {
-    let releases = ["0.1.0","0.1.1","0.1.2","0.1.3","0.1.4","0.1.5","0.1.6"]
+    let releases = ["0.1.0","0.1.1","0.1.2","0.1.3","0.1.4","0.1.5","0.1.6","0.1.7"]
     for i in 0..releases.len() {
         let series = "0.${4+i}"
         assert product_version(releases[i],series)? == "${series}.65535"
     }
-    assert product_version("0.1.7-snapshot.1",MSI_SERIES)? == "0.11.1"
-    assert product_version("0.1.7-snapshot.65534",MSI_SERIES)? == "0.11.65534"
-    assert product_version("0.1.7",MSI_SERIES)? == "0.11.65535"
-    for bad in ["0.1","0.1.0-beta.1","0.1.7-snapshot.0","0.1.7-snapshot.01","0.1.7-snapshot.65535"] {
+    assert product_version("0.1.8-snapshot.1",MSI_SERIES)? == "0.12.1"
+    assert product_version("0.1.8-snapshot.65534",MSI_SERIES)? == "0.12.65534"
+    assert product_version("0.1.8",MSI_SERIES)? == "0.12.65535"
+    for bad in ["0.1","0.1.0-beta.1","0.1.8-snapshot.0","0.1.8-snapshot.01","0.1.8-snapshot.65535"] {
         assert (try product_version(bad,MSI_SERIES)) is .Err(_)
     }
     for bad in ["0.256","256.0","-1.0","00.2","1.2.3"] {
-        assert (try product_version("0.1.7",bad)) is .Err(_)
+        assert (try product_version("0.1.8",bad)) is .Err(_)
     }
 }

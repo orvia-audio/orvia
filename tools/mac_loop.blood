@@ -1,0 +1,136 @@
+namespace tooling
+
+// Only disposable GitHub-hosted Macs may install these loopback drivers.
+// Verify every package and payload before changing HAL. Never overwrite
+// an existing device, even if it has one of the expected names.
+priv const HAL: str = "/Library/Audio/Plug-Ins/HAL"
+priv const LOOPS: [str;2] = ["BlackHole2ch","BlackHole16ch"]
+
+fn mac_command(args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command(args)
+    cmd.timeout_ns = 90*SECOND
+    let _ = capture(cmd)?
+}
+
+fn check_signal(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError } {
+    if std.sys.Signals.try_recv(watch)? is .Some(_) { fail problem("Interrupted macOS audio test") }
+}
+
+fn prepare_loops(work: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    for name in ["test-tone","tone"] {
+        mac_command(["install","-m","755","target/mac-probes/$name","$work/$name"])?
+    }
+    // Negative cases deliberately log warnings. Preserve stderr on failure.
+    mac_command(["$work/test-tone"])?
+    let sums = ["57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf",
+        "57254e2f76cd40db7f3f715238b1a2cb2bd08819d38abf4087f2944f71a3641a"]
+    for i in 0..LOOPS.len() {
+        let name = LOOPS[i]
+        let pkg = "$work/$name-0.7.1.pkg"
+        fetch("https://existential.audio/downloads/$name-0.7.1.pkg",sums[i],pkg)?
+        mac_command(["pkgutil","--check-signature",pkg.clone()])?
+        mac_command(["pkgutil","--expand-full",pkg.clone(),"$work/$name"])?
+        mac_command(["codesign","--verify","--strict","$work/$name/BlackHole.pkg/Payload/$name.driver"])?
+    }
+}
+
+@derive(Copy)
+struct InstalledLoop { index: u64, dev: u64, inode: u64 }
+
+fn install_loops(work: str, mut owned: Vec<InstalledLoop>, watch: std.sys.SignalWatcher) needs {
+    std.sys.Signals, std.sys.Fs, std.sys.Process
+} fails { std.sys.IoError } {
+    for i in 0..LOOPS.len() {
+        check_signal(watch)?
+        let name = LOOPS[i]
+        let path = "$HAL/$name.driver"
+        mac_command(["sudo","-n","mkdir","-m","755",path.clone()])?
+        let stat = std.sys.Fs.lstat(path)?
+        ensure(stat.kind is .Dir,"Unexpected HAL object at $path")?
+        owned.push(InstalledLoop { index: i, dev: stat.dev, inode: stat.inode })
+        mac_command(["sudo","-n","ditto","$work/$name/BlackHole.pkg/Payload/$name.driver",path.clone()])?
+        mac_command(["sudo","-n","chown","-R","root:wheel",path.clone()])?
+    }
+    mac_command(["sudo","-n","killall","coreaudiod"])?
+}
+
+fn remove_loop(loopback: InstalledLoop) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$HAL/${LOOPS[loopback.index]}.driver"
+    let current = std.sys.Fs.lstat(path)?
+    ensure(current.kind is .Dir && current.dev == loopback.dev && current.inode == loopback.inode,
+        "HAL directory changed since creation: $path")?
+    mac_command(["sudo","-n","rm","-rf","--",path.clone()])?
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        fail problem("Temporary driver still present: $path")
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, path: file } => fail std.sys.io(kind,file)
+    }
+}
+
+fn remove_loops(owned: [InstalledLoop]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if owned.len() == 0 { return }
+    let ok = true
+    for item in owned {
+        if (try remove_loop(item)) is .Err(e) {
+            std.sys.Stdio.eprintln("Temporary driver cleanup failed: ${e.path}")
+            ok = false
+        }
+    }
+    mac_command(["sudo","-n","killall","coreaudiod"])?
+    ensure(ok,"Temporary BlackHole cleanup failed")?
+    line("Removed temporary BlackHole drivers")?
+}
+
+fn mac_available(tone: str, watch: std.sys.SignalWatcher) needs {
+    std.sys.Signals, std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    for _ in 0..40 {
+        check_signal(watch)?
+        let cmd = command([tone.clone(),"--check"])
+        cmd.timeout_ns = 10*SECOND
+        let result = std.sys.Process.run_status(cmd)?
+        ensure(!result.timed_out,"Loop discovery timed out")?
+        if result.status is .Code { code: 0 } { return }
+        sleep_ms(500)
+    }
+    fail problem("Both virtual loops must be available")
+}
+
+fn fresh_host() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    ensure((std.sys.Env.var("ORVIA_ALLOW_FRESH_HOST") ?? "") == "1",
+        "Two direct controls were interrupted before engine startup")?
+    let .Some(path) = std.sys.Env.var("GITHUB_OUTPUT") else { fail problem("Missing GitHub output") }
+    let output = std.sys.Fs.open(path,.Append)?
+    defer std.sys.Fs.close_quiet(move output)
+    std.sys.Fs.write_all(output,b"fresh_host=true\n")?
+    line("::warning::Two direct controls were interrupted. A fresh Mac must measure this package.")?
+}
+
+fn mac_route(rest: [str]) needs {
+    std.sys.Env, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    ensure(rest.len() == 1,"Usage: orvia-tools test-route ENGINE")?
+    ensure(std.os.target() is .MacOs && (std.sys.Env.var("RUNNER_ENVIRONMENT") ?? "") == "github-hosted" &&
+        (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true","Driver test requires an ephemeral GitHub-hosted Mac")?
+    let engine = std.sys.Fs.resolve(rest[0])?
+    let work = scratch(std.sys.temp_dir())?
+    defer discard_tree(work)
+    prepare_loops(work)?
+    let watch = std.sys.Signals.open([.Int,.Term,.Hup])?
+    let owned = Vec.new<InstalledLoop>()
+    let measured = try {
+        install_loops(work,mut owned,watch)?
+        mac_available("$work/tone",watch)?
+        probe_session(engine,work,"$work/tone",watch)?
+    }
+    let cleanup = try remove_loops(owned)
+    let interrupted = try check_signal(watch)
+    watch.close()?
+    cleanup?
+    interrupted?
+    // Only a direct control failure before launching the engine can hand
+    // this build to another host, and only after removing both devices.
+    if !measured? { fresh_host()? }
+}

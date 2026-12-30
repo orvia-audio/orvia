@@ -4,7 +4,7 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p dist target/release
-version=$(python3 installer/distribution.py --notices "$work/THIRD-PARTY-NOTICES.txt")
+version=$(target/orvia-tools version --notices "$work/THIRD-PARTY-NOTICES.txt")
 export BLOOD_CPU=generic
 
 case "$(uname -s)-$(uname -m)" in
@@ -20,17 +20,17 @@ case "$(uname -s)-$(uname -m)" in
             *) echo "Unsupported Mac target: $arch" >&2; exit 1 ;;
         esac
         if [[ ${2:-} == --from-ir ]]; then
-            python3 installer/compile.py "$arch" --from-ir
+            target/orvia-tools compile "$arch" --from-ir
         else
-            python3 tools/prepare.py
-            python3 installer/compile.py "$arch"
+            target/orvia-tools prepare
+            target/orvia-tools compile "$arch"
         fi
         app="$work/image/Orvia.app"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/Orvia.iconset"
         install -m755 "target/release/$arch/orvia" "target/release/$arch/orvia-engine" "$app/Contents/MacOS/"
         cp installer/macos/Info.plist "$app/Contents/"
         plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$app/Contents/Info.plist"
-        python3 installer/icon.py "$work/orvia-1024.png"
+        target/orvia-tools icon "$work/orvia-1024.png"
         for size in 16 32 128 256 512; do
             for scale in 1 2; do
                 suffix=""; if [[ $scale == 2 ]]; then suffix="@2x"; fi
@@ -47,9 +47,9 @@ case "$(uname -s)-$(uname -m)" in
         hdiutil create -quiet -ov -format UDZO -srcfolder "$work/image" -volname Orvia "dist/Orvia-$version-macos-${host}.dmg"
         ;;
     Linux-x86_64)
-        python3 tools/prepare.py --wgpu
+        target/orvia-tools prepare --wgpu
         source installer/linux/environment.sh
-        python3 installer/compile.py linux
+        target/orvia-tools compile linux
         blood --frozen build engine.main --opt 3 -o target/release/orvia-engine
         root="$work/package"
         install -Dm755 target/release/orvia "$root/usr/bin/orvia"

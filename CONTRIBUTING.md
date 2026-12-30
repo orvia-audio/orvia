@@ -7,16 +7,15 @@ Write comments and commits in English. Keep each commit focused. Document units 
 Follow the [platform setup](docs/testing.md). Run these checks from the workspace root.
 
 ```sh
-blood pkg fetch
-blood --frozen lint mix desktop engine orvia measure
-blood --frozen test mix desktop engine orvia --release --engine native
+blood --frozen lint mix desktop engine orvia measure tooling
+blood --frozen test mix desktop engine orvia tooling --release --engine native
 ```
 
 Keep device callbacks bounded. Do model inference off the device thread and keep disk access on the control or recording side. For audio changes, run the transport and [listening checks](docs/testing.md#audio-routing-checks). Include block times for the affected workloads in your review.
 
 ## Dependencies
 
-The compiler version in `workspace.blood` and the archive checksums in [tools/prepare.py](tools/prepare.py) must agree. Update package requirements in `package.blood`, run `blood pkg lock`, review `package.lock` and verify a fresh fetch. Check native header and library hashes and update [licenses](licenses) when changing those dependencies. A model update must include the new layout, reference tests, provenance and the hashes checked by [distribution.py](installer/distribution.py).
+The compiler version in `workspace.blood` and the archive checksums in [tools/bootstrap.mjs](tools/bootstrap.mjs) must agree. Update package requirements in `package.blood`, run `blood pkg lock`, review `package.lock` and verify a fresh fetch. Check native header and library hashes and update [licenses](licenses) when changing those dependencies. A model update must include the new layout, reference tests, provenance and the hashes checked by [the distribution checks](tools/distribution.blood).
 
 ## UI snapshots
 
@@ -40,4 +39,4 @@ After editing an action reference, run `gh actions-lock` and commit the generate
 
 ## Versions
 
-Use `X.Y.Z-snapshot.N` for distributed development builds and tag stable releases as `vX.Y.Z`. Set the version in the mixer and engine manifests and in `platform/state.blood`. Check that `python3 installer/distribution.py` reports the intended version. Increment `CFBundleVersion` in the macOS Info.plist for each distributed build. Within a Windows Installer series, snapshots use their sequence number as the third numeric field and stable uses 65535. Advance the series for the next release.
+Use `X.Y.Z-snapshot.N` for distributed development builds and tag stable releases as `vX.Y.Z`. Set the version in the mixer and engine manifests and in `platform/state.blood`. Check that `target/orvia-tools version` reports the intended version. Increment `CFBundleVersion` in the macOS Info.plist for each distributed build. Within a Windows Installer series, snapshots use their sequence number as the third numeric field and stable uses 65535. Advance the series for the next release. Check a proposed mapping with `target/orvia-tools product-version VERSION [--series X.Y]` before editing the manifests.

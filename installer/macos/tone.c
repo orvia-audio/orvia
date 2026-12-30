@@ -143,7 +143,7 @@ typedef struct {
     AudioDeviceIOProcID proc;
     UInt32 channels;
     unsigned cursor;
-    atomic_bool generate, recording, failed;
+    atomic_bool generate, recording, failed, active;
     Trace trace;
 } Loop;
 
@@ -194,11 +194,12 @@ static OSStatus callback(AudioObjectID id, const AudioTimeStamp *now, const Audi
             add_sample(t, (Frame){in[0], in[1]});
         if (t->frames == total) atomic_store(&loop->recording, false);
     }
+    atomic_store_explicit(&loop->active, true, memory_order_relaxed);
     return noErr;
 }
 
-static int start(Loop *loop) {
-    atomic_store(&loop->generate, true);
+static int start(Loop *loop, bool generate) {
+    atomic_store(&loop->generate, generate);
     return AudioDeviceCreateIOProcID(loop->device, callback, loop, &loop->proc) == noErr &&
            AudioDeviceStart(loop->device, loop->proc) == noErr;
 }
@@ -270,11 +271,13 @@ static int measure(Loop *source_loop, Loop *receiver_loop, int gain) {
 
 enum { unstable_control = 7 };
 
-static int session(Loop *a, Loop *b) {
-    if (!start(a) || !start(b)) return 4;
+// Keep the measuring clients open across both controls and both gains.
+// A second process supplies the receiver tone for the second control,
+// exercising the same number of clients as the packaged application.
+static int preflight(Loop *a, Loop *b, const char *label, int *interruptions) {
     int needed = 1;
     for (int attempt = 1; needed; ++attempt) {
-        fprintf(stderr, "Control: direct Core Audio on both devices, engine not running, take %d\n", attempt);
+        fprintf(stderr, "Control: %s, engine not running, take %d\n", label, attempt);
         int control = measure(a, b, 0);
         if (control == pass) {
             --needed;
@@ -282,18 +285,45 @@ static int session(Loop *a, Loop *b) {
         }
         if (control != interrupted_capture) return control;
         fprintf(stderr, "::warning::Direct control interrupted without Orvia\n");
-        if (attempt > 1) return unstable_control;
+        if (++(*interruptions) >= 2) return unstable_control;
         // After an interruption require sustained recovery over the
         // duration of both gain measurements before starting the app.
         needed = 2;
     }
+    return pass;
+}
+
+static int peer(Loop *a, Loop *b) {
+    // Open both endpoints, writing silence to the source. No Orvia code
+    // or inter-device audio queue participates in this reference.
+    if (!start(a, false) || !start(b, true)) return 4;
+    puts("peer ready");
+    fflush(stdout);
+    int command;
+    if (scanf("%d", &command) != 1 || command != 0) return 5;
+    if (!atomic_load(&a->active) || !atomic_load(&b->active) ||
+        atomic_load(&a->failed) || atomic_load(&b->failed)) return incomplete;
+    return check_periods(verify) ? pass : 6;
+}
+
+static int session(Loop *a, Loop *b) {
+    if (!start(a, true) || !start(b, true)) return 4;
+    int interruptions = 0;
+    int result = preflight(a, b, "direct Core Audio on both devices", &interruptions);
+    if (result != pass) return result;
     atomic_store(&b->generate, false);
+    puts("start peer");
+    fflush(stdout);
+    int request;
+    if (scanf("%d", &request) != 1 || request != 1) return 5;
+    result = preflight(a, b, "separate Core Audio sender", &interruptions);
+    if (result != pass) return result;
     puts("ready");
     fflush(stdout);
     for (int gain = 100; gain >= 50; gain -= 50) {
         int command;
         if (scanf("%d", &command) != 1 || command != gain) return 5;
-        int result = interrupted_capture;
+        result = interrupted_capture;
         for (int attempt = 1; attempt <= 3 && result == interrupted_capture; ++attempt) {
             fprintf(stderr, "Gain %d%%, complete take %d\n", gain, attempt);
             result = measure(a, b, gain);
@@ -307,10 +337,16 @@ static int session(Loop *a, Loop *b) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check") == 0) return check_periods(discover) ? 0 : 1;
-    if (argc != 2 || strcmp(argv[1], "--session")) return 5;
+    if (argc != 2 || (strcmp(argv[1], "--session") && strcmp(argv[1], "--peer"))) return 5;
     if (!check_periods(remember)) return 6;
     for (int i = 0; i < cycle; ++i) tone[i] = .25 * sin(i * 440 * (2 * M_PI / rate));
     Loop a = {.device = ids[0], .channels = 16}, b = {.device = ids[1], .channels = 2};
+    if (!strcmp(argv[1], "--peer")) {
+        int result = peer(&a, &b);
+        stop(&b);
+        stop(&a);
+        return result;
+    }
     int result = session(&a, &b);
     if (result == unstable_control) {
         stop(&b);

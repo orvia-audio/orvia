@@ -1,0 +1,173 @@
+namespace tooling
+
+@derive(std.Json)
+struct LogRow { @std.Json(raw: true) event: str }
+
+fn check_leases(dir: str, previous: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let settings = "$dir/settings.json"
+    let lease = "$dir/observe"
+    let other = "$dir/stop-engine-0"
+    let status = "$dir/status.json"
+    let first = Deadline.after(25)
+    while !peek("$dir/engine-log.txt").contains("Cannot read settings") {
+        first.again("The engine did not detect the truncated settings")?
+    }
+    ensure(!exists(status),"An expired observer kept the engine reporting")?
+    ensure(read(settings)? == previous,"The invalid settings were overwritten")?
+    // An external observer refreshes the same lease through a hard link.
+    let alias = "$dir/external-observer"
+    try { std.os.link(lease,alias)? } catch { std.os.Errno { code } => fail std.sys.io_of(code,alias) }
+    touch(alias)?
+    let active = Deadline.after(25)
+    while !report(dir).message.contains("Cannot read settings") { active.again("Missing external observer")? }
+    let content = r#"{"noise_method":"spectral","mixing":"left","language":"japanese","input":"missing:input","output":"missing:output","unknown":5}"#
+    std.sys.Fs.write_atomic(settings,content)?
+    let recovery = Deadline.after(25)
+    loop {
+        let rows = std.json.decode<Vec<LogRow>>(peek("$dir/engine-log.json")) ?? []
+        let migrated = false
+        for row in rows { if row.event == r#"{"noise":"webrtc"}"# { migrated = true } }
+        if migrated && report(dir).message.contains("disconnected") { break }
+        recovery.again("Could not recover in place with older settings")?
+    }
+    ensure(read(settings)? == content && exists(other),"Changed settings or consumed an unrelated stop request")?
+    let second = "$dir/observe-test-summary"
+    touch(second)?
+    remove(lease)?
+    sleep_ms(700)
+    ensure(report(dir).message.contains("disconnected"),"One observer removed another's lease")?
+    remove(second)?
+    wait_file(status,false,"Unobserved status did not retire")?
+}
+
+fn controls_test(engine: str, p: Profile) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc
+} fails { std.sys.IoError } {
+    let dir = p.dir
+    let old = "["
+    for i in 0..170 { old.push("{\"timestamp\":\"$i\",\"event\":\"stopped\"},") }
+    old.push(r#"{"timestamp":"earlier","event":{"streaming":"旧マイク\r\nUSB"}}]"#)
+    std.sys.Fs.write_atomic("$dir/engine-log.json",old)?
+    let truncated = "{\"gain_percent\":"
+    std.sys.Fs.write_atomic("$dir/settings.json",truncated)?
+    let lease = "$dir/observe"
+    touch(lease)?
+    let stale = std.time.Timestamp { ns: std.time.wall_ns()-30000000000 }
+    std.sys.Fs.set_times(lease,.At { value: stale },.At { value: stale })?
+    touch("$dir/stop-engine-0")?
+    let child = p.env.start([engine.clone()])?
+    defer child.abort()
+    let id = child.pid()
+    let outcome = try {
+        check_leases(dir,truncated)?
+        running(mut child,"engine")?
+    }
+    touch("$dir/stop-engine-$id")?
+    wait_exit(mut child,10,"engine")?
+    if outcome is .Err(e) { fail e }
+    let lines = std.text.lines(read("$dir/engine-log.txt")?)
+    let events = std.json.decode<Vec<LogRow>>(read("$dir/engine-log.json")?) ?? []
+    ensure(exists("$dir/stop-engine-0") && lines.len() == 160 && events.len() == 160
+        && events[159].event == "\"stopped\"","Incorrect stop request or log retention")?
+    let preserved = false
+    for row in lines { if row.contains("Streaming: 旧マイク USB") { preserved = true } }
+    ensure(preserved,"Lost a migrated log entry")?
+    line("Lease ownership, migration, recovery and bounded log history passed")?
+}
+
+fn restart_via_ui(p: Profile, version: str, pid: u32) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock
+} fails { std.sys.IoError } {
+    let matches = p.env.output(["xdotool","search","--sync","--onlyvisible","--name","^Orvia$"],10)?
+    let windows = std.text.lines(matches)
+    if windows.len() == 0 { fail problem("Missing the Orvia window") }
+    let id = windows[0]
+    // The window can be mapped before it starts handling input. Wait for
+    // its page-specific observer before each click, including the switch to
+    // Preferences, so slow software rendering cannot merge the two actions.
+    let _ = p.env.output(["xdotool","windowsize",id.clone(),"830","610","windowfocus","--sync",id.clone()],6)?
+    wait_file("${p.dir}/observe-window-waveform",true,"The mixer did not display the waveform page")?
+    let _ = p.env.output(["xdotool","mousemove","--window",id.clone(),"70","575","click","1"],6)?
+    wait_file("${p.dir}/observe-window-summary",true,"Preferences did not open")?
+    let _ = p.env.output(["xdotool","mousemove","--window",id.clone(),"750","430","click","1"],6)?
+    let deadline = Deadline.after(25)
+    loop {
+        let now = p.pid()
+        if now != 0 && now != pid && report(p.dir).version == version { break }
+        deadline.again("Preferences did not restart the engine")?
+    }
+    wait_file("/proc/$pid",false,"The mixer did not reap its old engine")?
+    line("Restarted the engine and reaped the original child")?
+}
+
+fn check_mixer(mut child: std.sys.IoChild, mixer: str, engine: str, p: Profile, config: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock
+} fails { std.sys.IoError } {
+    let deadline = Deadline.after(25)
+    let initial = report(p.dir)
+    while initial.version == "" {
+        running(mut child,"mixer")?
+        deadline.again("No engine report")?
+        initial = report(p.dir)
+    }
+    running(mut child,"mixer")?
+    line("${initial.version} ${initial.message}")?
+    ensure(initial.window_observers,"Missing window observer")?
+    if std.os.windows() {
+        ensure(initial.message == "Selected virtual output is disconnected","Unexpected initial Windows route")?
+    } else {
+        ensure(initial.message.contains("Choose a virtual output"),"Unexpected initial audio route")?
+    }
+    let pid = p.pid()
+    ensure(pid != 0,"Missing engine PID")?
+    for duplicate in [mixer.clone(),engine.clone()] { let _ = p.env.output([duplicate.clone()],8)? }
+    wait_file("${p.dir}/show-window",false,"Original window did not consume the show request")?
+    running(mut child,"mixer")?
+    ensure(p.pid() == pid,"A duplicate replaced the engine")?
+    if std.os.linux() { restart_via_ui(p,initial.version,pid)? }
+    ensure(read("${p.dir}/settings.json")? == config,"The mixer changed the settings")?
+}
+
+// Run both programs in a dedicated profile. Do not open a real microphone.
+fn launch(binary: str) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc
+} fails { std.sys.IoError } {
+    let mixer = std.sys.Fs.resolve(binary)?
+    let path = if std.os.windows() { std.text.replace(mixer,"\\","/") } else { mixer.clone() }
+    let .Ok(parts) = try std.text.rsplit_once(path,"/") else { fail problem("Expected a mixer path") }
+    let ext = if std.os.windows() { ".exe" } else { "" }
+    let engine = "${parts.before}/orvia-engine$ext"
+    ensure(exists(engine),"No sibling engine at $engine")?
+    let home = scratch(std.sys.temp_dir())?
+    defer discard_tree(home)
+    let p = profile(std.sys.Fs.resolve(home)?)?
+    let config = if std.os.windows() { windows_offline() } else { r#"{"check_updates_automatically":false}"# }
+    std.sys.Fs.write_atomic("${p.dir}/settings.json",config)?
+    touch("${p.dir}/observe")?
+    let child = p.env.start([mixer.clone()])?
+    defer child.abort()
+    let outcome = try check_mixer(mut child,mixer,engine,p,config)
+    let closed = try {
+        touch("${p.dir}/close-window")?
+        wait_exit(mut child,12,"mixer")?
+    }
+    let stopped = try p.stop_engine()
+    if outcome is .Err(e) { fail e }
+    if closed is .Err(e) { fail e }
+    if stopped is .Err(e) { fail e }
+    let deadline = Deadline.after(25)
+    while !std.text.trim(peek("${p.dir}/engine-log.txt")).ends_with("Engine stopped") {
+        deadline.again("Missing engine stop record")?
+    }
+    line("Launch, duplicate activation, settings preservation and shutdown passed")?
+    controls_test(engine,p)?
+}
+
+fn test_package(msi: str) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc
+} fails { std.sys.IoError } {
+    let work = scratch("target")?
+    defer discard_tree(work)
+    extract_msi(msi,work)?
+    launch("$work/orvia.exe")?
+}

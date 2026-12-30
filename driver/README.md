@@ -6,14 +6,15 @@ The PortCls and WaveRT code derives from Microsoft's [Simple Audio Sample at d49
 
 ## Build a test package
 
-Use Windows 11 x64, Visual Studio 2022 C++ Build Tools, a Windows SDK and NuGet CLI. From the repository root in an **x64 Native Tools Command Prompt** run the following commands.
+Use Windows 11 x64, Visual Studio 2022 C++ Build Tools, a Windows SDK and NuGet CLI. Complete the [Windows build setup](../docs/testing.md#windows-11-x64) first. From the repository root in an **x64 Native Tools Command Prompt** run the following commands.
 
 ~~~bat
 nuget install Microsoft.Windows.WDK.x64 -Version 10.0.26100.6584 -OutputDirectory target\wdk -Source https://api.nuget.org/v3/index.json -NonInteractive
-powershell -NoProfile -File driver\build.ps1 -TestSign
+target\orvia-tools.exe build-driver --test-sign
+target\orvia-tools.exe build-windows --with-test-driver
 ~~~
 
-The script compiles the driver, signs the SYS, validates the INF, builds its catalog and signs the CAT. The package is in `target/driver/package`. The adjacent `Orvia-Test.cer` contains the public certificate. The script discards its temporary signing key. Each signed build has a different certificate. Omit `-TestSign` for a compile and catalog check.
+The first Blood command compiles the driver, signs the SYS, validates the INF, builds its catalog and signs the CAT. The package is in `target/driver/package`. The adjacent `Orvia-Test.cer` contains the public certificate. The tool removes its temporary certificate and non-exportable signing key from the build account. Each signed build has a different certificate. For an unsigned compile and catalog check, run `target\orvia-tools.exe build-driver` alone. The lab MSI requires both signatures.
 
 ## Load the driver in a lab
 

@@ -96,7 +96,7 @@ With meters on and independent channels, median processing time for DeepFilterNe
 
 The installed Linux engine ran in Ubuntu 24.04.5 with PipeWire 1.0.5, on a Core i9-14900F under WSL2. The container had five CPUs and 6 GiB available. Both builds used the same isolated graph. Four pairs per configuration alternated execution order. The [40 runs](measurements/linux-route.csv) all delivered a finite signal to the receiver. Every engine reported zero missing and dropped frames. These are the application's counters, which cannot rule out a dropout elsewhere in the chain.
 
-**Delay with suppression off fell from 69.65 to 54.17 ms** (−15.48 ms, −22.2%). The ranges were 68.27–75.58 and 52.42–55.00 ms respectively. A single 48 kHz capture recorded the test microphone on one channel and the virtual microphone on the other. The [route benchmark](../bench/route.py) compares matching onsets above 0.1 full scale for 14 bursts of 440 Hz per run. Each median pools 56 onsets. The port uses 5 ms PulseAudio requests and a 20 ms playback target. A different sound server, device or graph can change the delay.
+**Delay with suppression off fell from 69.65 to 54.17 ms** (−15.48 ms, −22.2%). The ranges were 68.27–75.58 and 52.42–55.00 ms respectively. A single 48 kHz capture recorded the test microphone on one channel and the virtual microphone on the other. The [route benchmark](../tools/bench_route.blood) compares matching onsets above 0.1 full scale for 14 bursts of 440 Hz per run. Each median pools 56 onsets. The port uses 5 ms PulseAudio requests and a 20 ms playback target. A different sound server, device or graph can change the delay.
 
 ### Background engine
 
@@ -172,15 +172,15 @@ The original test suite ran 102 passing tests on Windows. Its display fixture wa
 | --- | --- | --- |
 | Processor | All three noise filters, gain, low cut, compressor, mono, channel separation and filter history | Paired outputs on all three platforms and [DSP tests](../mix/compatibility_tests.blood) |
 | Audio transport | Device callbacks from 1 to 32 channels, stale data, underruns, stalled playback, queue wrap and 1,920,000 concurrent frames in order | [Native test](../tests/transport.c) on all three platforms, with memory and undefined behavior checks on Linux and a thread sanitizer on macOS |
-| Routing | Installed virtual microphone, 440 Hz input, separate receiver-side monitor signal, live controls, default source change, recovery after device removal and termination with a stopped sound server | [PipeWire integration](../installer/linux/test-route.py) |
-| Recording | Standalone window, recording and playback, silent retake, cancellation, preserving the previous WAV and reading older files | [Linux application](../installer/linux/test-route.py) and [file checks](../mixer/file_tests.blood) |
+| Routing | Installed virtual microphone, 440 Hz input, separate receiver-side monitor signal, live controls, default source change, recovery after device removal and termination with a stopped sound server | [PipeWire integration](../tools/route.blood) |
+| Recording | Standalone window, recording and playback, silent retake, cancellation, preserving the previous WAV and reading older files | [Linux application](../tools/route.blood) and [file checks](../mixer/file_tests.blood) |
 | Setup | Two-phrase adjustment, audition of the proposed filter, restoration of the previous mix, tone previews on the receiver sample and applying the recommendation | Linux application and [guide tests](../mix/guide_tests.blood) |
-| Existing profiles | Duplicate launch, separate observer files, damaged and older settings, bounded logs and orderly shutdown | [Launch test](../tests/launch.py) on Windows, Apple silicon and Ubuntu |
-| Interface | Live waveform and spectrum, pointer and keyboard changes, tray registration and panel restart, localized captions and state transitions | [Linux tray](../installer/linux/test-tray.py), PipeWire integration and [84 English and Japanese fixtures](../tests/ui/snapshots) |
+| Existing profiles | Duplicate launch, separate observer files, damaged and older settings, bounded logs and orderly shutdown | [Launch test](../tools/launch.blood) on Windows, Apple silicon and Ubuntu |
+| Interface | Live waveform and spectrum, pointer and keyboard changes, tray registration and panel restart, localized captions and state transitions | [Linux tray](../tools/panel.blood), PipeWire integration and [84 English and Japanese fixtures](../tests/ui/snapshots) |
 
 The fixtures cover the original 78 states and six new captures for engine version and restart states. They use new baselines for the Blood renderer. Typography, icons and line rendering differ from the previous UI.
 
-The [resampling check](../installer/linux/test-route.py) ran both versions with a 44.1 kHz mono generator and PipeWire graph. A receiver requested 48 kHz mono from the virtual microphone. Both versions identified the 440 Hz tone in the spectrum and reproduced a peak amplitude of 7,997 (rounded) from an input of 8,000 in signed 16-bit units. The sound server handled the rate conversion.
+The [resampling check](../tools/route.blood) ran both versions with a 44.1 kHz mono generator and PipeWire graph. A receiver requested 48 kHz mono from the virtual microphone. Both versions identified the 440 Hz tone in the spectrum and reproduced a peak amplitude of 7,997 (rounded) from an input of 8,000 in signed 16-bit units. The sound server handled the rate conversion.
 
 In a separate PipeWire test a 750 Hz tone played through the selected input while the headphones, microphone and both ends of the virtual cable were removed and restored in turn. The signal returned to the selected headphones, including when the microphone came back in mono. The test also attempted to select the default speaker as the virtual output. Every sample recorded on the speaker during the test was zero.
 
@@ -314,7 +314,7 @@ Follow the [platform setup](testing.md). The candidate-only check needs FFmpeg, 
 
 ```sh
 blood --frozen build measure.main --opt 3 -o target/measure
-python3 bench/compare.py target/measure --verify --rounds 0
+target/orvia-tools compare target/measure --verify --rounds 0
 ```
 
 For timings, omit `--rounds 0` and supply the desired repeat count. For a paired test, add `--reference` pointing to a separate executable that implements the [measurement protocol](../bench/main.blood). The stock desktop and engine binaries do not implement that interface. The reference used a temporary example linked to the unmodified processor in the base checkout. The [executable hashes](measurements/measure.csv) identify both measurement builds on each host. Only the candidate adapter is included here. To construct the same reference, use the following contract.
@@ -322,22 +322,22 @@ For timings, omit `--rounds 0` and supply the desired repeat count. For a paired
 1. Accept input path, output path, case and optional `unmetered`. Start one fresh processor per file. Read little-endian, interleaved stereo float32 at 48 kHz, in blocks of 480 frames. Use the default settings with separate channels, gain 100%, low cut off, compression 1 and suppression limit 100 dB.
 2. Select the filter by the first part of the case. `off` disables suppression. `average` mixes channels to mono, `tone` enables 165% gain, 90 Hz low cut and ratio 3, and `limit` or `dry` sets the DeepFilterNet3 limit to 12 or 0 dB. In `ramp` switch every 100 blocks starting at block 0 between (175%, 130 Hz, 4, 12 dB) and (80%, off, 1, 100 dB).
 3. Time just the base processor's `process_with_levels` or `process_unmetered` call on each block. Exclude control changes, initialization, input generation, file I/O and serialization. Save every output block, including warm-up. For metered runs append `.meters` to the output path for a second float32 file with output peak, before and after peaks, then before and after power per block.
-4. Discard the first 100 block times. Sort the remaining 1,300 and print elements 650 and 1,287 using zero-based indexing, in nanoseconds. The [comparison script](../bench/compare.py) alternates execution order on each round. The output comparisons include warm-up blocks.
+4. Discard the first 100 block times. Sort the remaining 1,300 and print elements 650 and 1,287 using zero-based indexing, in nanoseconds. The [comparison tool](../tools/compare.blood) alternates execution order on each round. The output comparisons include warm-up blocks.
 
 ```sh
-python3 bench/compare.py target/measure --reference "$BASE_MEASURE" --verify --rounds 10 --output results.json
+target/orvia-tools compare target/measure --reference "$BASE_MEASURE" --verify --rounds 10 --output results.json
 ```
 
 Use `--rounds 20 --pin 4` on the Windows test machine. The Linux run used `--rounds 10 --pin 4`. The macOS run used `--inputs` with the two Windows-decoded raw files. The audio hashes in the result must match between hosts. On an isolated Ubuntu desktop with the packaged PipeWire configuration installed, use the two engine paths and keep each mixer beside its matching engine.
 
 ```sh
-xvfb-run -a dbus-run-session -- python3 bench/route.py "$BASE_ENGINE" /usr/bin/orvia-engine --rounds 4 --output hidden.json
-xvfb-run -a dbus-run-session -- python3 bench/route.py "$BASE_ENGINE" /usr/bin/orvia-engine --rounds 4 --mixer --modes deepfilternet3 --output visible.json
-xvfb-run -a dbus-run-session -- python3 bench/controls.py /usr/bin/orvia-engine --reference "$BASE_ENGINE" --cycles 10 --output controls.csv
+xvfb-run -a dbus-run-session -- target/orvia-tools bench-route "$BASE_ENGINE" /usr/bin/orvia-engine --rounds 4 --output hidden.json
+xvfb-run -a dbus-run-session -- target/orvia-tools bench-route "$BASE_ENGINE" /usr/bin/orvia-engine --rounds 4 --mixer --modes deepfilternet3 --output visible.json
+xvfb-run -a dbus-run-session -- target/orvia-tools bench-controls /usr/bin/orvia-engine --reference "$BASE_ENGINE" --cycles 10 --output controls.csv
 ```
 
-The [control test](../bench/controls.py) writes a new CSV and refuses to overwrite an existing file. Omit `--reference` to check the new engine alone. Allow about five and a half minutes per engine for ten cycles. The test uses an isolated graph. It checks the most recent 100 ms of synthetic audio at each step and writes only summary values to disk.
+The [control test](../tools/controls.blood) writes a new CSV and refuses to overwrite an existing file. Omit `--reference` to check the new engine alone. Allow about five and a half minutes per engine for ten cycles. The test uses an isolated graph. It checks the most recent 100 ms of synthetic audio at each step and writes only summary values to disk.
 
-To repeat the version mismatch check, keep the two executable pairs in separate directories and use an isolated Linux profile and [test microphone](../installer/linux/test-route.py). Start one engine and wait for a streaming report. Open the mixer from the other directory. Check that starting automatic suppression setup creates no recording stream or audition file. Restart the engine from Preferences and check that the new PID reports the mixer's version and receives audio. Reopen the mixer and confirm that setup now opens a capture stream. Compare the settings bytes before and after the restart, then repeat with the directories reversed.
+To repeat the version mismatch check, keep the two executable pairs in separate directories and use an isolated Linux profile and [test microphone](../tools/route.blood). Start one engine and wait for a streaming report. Open the mixer from the other directory. Check that starting automatic suppression setup creates no recording stream or audition file. Restart the engine from Preferences and check that the new PID reports the mixer's version and receives audio. Reopen the mixer and confirm that setup now opens a capture stream. Compare the settings bytes before and after the restart, then repeat with the directories reversed.
 
-For the disconnected-engine results, use PowerShell 7.4+ with `./bench/engine.ps1 -Reference $BaseEngine -Candidate $CandidateEngine` on Windows, or `python3 bench/engine-macos.py "$BASE_ENGINE" "$CANDIDATE_ENGINE" --output startup.json` on macOS. These runs never need an active microphone. The Windows script reads working set and private bytes from the process. The macOS script reads RSS in KiB.
+To measure a disconnected engine on Windows or macOS, run `target/orvia-tools bench-engine BASE_ENGINE CANDIDATE_ENGINE --output startup.json` with both executable paths. Use `target\orvia-tools.exe` from a Windows command prompt. The command warms both builds, alternates their order for ten pairs and prints a JSON record for each run. Use `--rounds` and `--seconds` to change the pair count and observation interval. It selects missing endpoints and reports working set and private bytes on Windows or RSS in KiB on macOS.

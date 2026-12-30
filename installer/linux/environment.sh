@@ -1,4 +1,4 @@
-# Source from the workspace root after tools/prepare.py --wgpu.
+# Source from the workspace root after target/orvia-tools prepare --wgpu.
 # Blood restricts includes in external packages to system header directories.
 # Use the archive for both native test processes and the installed desktop.
 for header in webgpu.h wgpu.h; do

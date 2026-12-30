@@ -1,0 +1,189 @@
+namespace tooling
+
+fn tags(bytes: [u8]) -> Vec<xml.Token> fails { std.sys.IoError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(bytes)
+    scanner.finish()
+    let items = Vec.new<xml.Token>()
+    loop {
+        let .Ok(step) = try scanner.next() else { fail problem("Malformed XML") }
+        match step {
+            .Token { token } => {
+                if token.kind is .StartTag || token.kind is .EmptyTag { items.push(token) }
+            }
+            .Eof => break
+            .NeedMore => fail problem("Incomplete XML")
+        }
+    }
+    move items
+}
+
+fn attribute(node: xml.Token, bytes: [u8], name: str) -> str fails { std.sys.IoError } {
+    let .Some(attr) = node.attr(bytes,name) else { fail problem("Missing XML attribute '$name'") }
+    attr.value(bytes)
+}
+
+fn real(s: str) -> f64 fails { std.sys.IoError } {
+    let .Ok(value) = try std.num.parse_f64(s) else { fail problem("Invalid number '$s'") }
+    if !value.is_finite() { fail problem("Expected a finite number, got '$s'") }
+    value
+}
+
+struct Artwork {
+    width: f64 = 0.0
+    half: f64 = 0.0
+    radii: Vec<f64> = Vec.new()
+    x: f64 = 0.0
+    y: f64 = 0.0
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    colors: Vec<u8> = Vec.new()
+}
+
+fn artwork(svg: [u8]) -> Artwork fails { std.sys.IoError } {
+    let art = Artwork {}
+    for node in tags(svg)? {
+        if node.named(svg,"svg") { art.width = real(attribute(node,svg,"width")?)? }
+        if node.named(svg,"g") { art.half = real(attribute(node,svg,"stroke-width")?)?/2.0 }
+        if node.named(svg,"circle") {
+            if real(attribute(node,svg,"cx")?)? != art.width/2.0 || real(attribute(node,svg,"cy")?)? != art.width/2.0 {
+                fail problem("Icon rings must be centered")
+            }
+            art.radii.push(real(attribute(node,svg,"r")?)?)
+        }
+        if node.named(svg,"linearGradient") {
+            art.x = real(attribute(node,svg,"x1")?)?
+            art.y = real(attribute(node,svg,"y1")?)?
+            art.dx = real(attribute(node,svg,"x2")?)?-art.x
+            art.dy = real(attribute(node,svg,"y2")?)?-art.y
+        }
+        if node.named(svg,"stop") {
+            let value = attribute(node,svg,"stop-color")?
+            let rgb = std.text.strip_prefix(value,"#") ?? ""
+            let .Ok(color) = try std.enc.hex_decode_vec(rgb) else { fail problem("Invalid icon color") }
+            if color.len() != 3 { fail problem("Expected an RGB icon color") }
+            art.colors.push_bytes(color)
+        }
+    }
+    if art.width <= 0.0 || art.half <= 0.0 || art.radii.len() != 2 || art.colors.len() != 6
+        || (art.dx == 0.0 && art.dy == 0.0) { fail problem("Expected two rings and a two-stop gradient") }
+    move art
+}
+
+fn edge(art: Artwork, x: f64, y: f64) -> f64 {
+    let d = std.f64.hypot(x-art.width/2.0,y-art.width/2.0)
+    (d-art.radii[0]).abs().min((d-art.radii[1]).abs())-art.half
+}
+
+fn icon_png(art: Artwork, size: u32) -> Vec<u8> fails { std.sys.IoError } {
+    let pixels = Vec.with_capacity<u8>(size.to_u64()*size.to_u64()*4)
+    let scale = art.width/size.to_f64()
+    for row in 0..size.to_u64() {
+        let y = (row.to_f64()+0.5)*scale
+        for col in 0..size.to_u64() {
+            let x = (col.to_f64()+0.5)*scale
+            let distance = edge(art,x,y)
+            if distance >= 0.71*scale { pixels.push_u32_le(0); continue }
+            let alpha = 255u8
+            // Only edge pixels need 8 by 8 supersampling.
+            if distance > -0.71*scale {
+                let coverage = 0u32
+                for i in 0..8 {
+                    for j in 0..8 {
+                        if edge(art,x+(i.to_f64()-3.5)*scale/8.0,y+(j.to_f64()-3.5)*scale/8.0) < 0.0 {
+                            coverage = coverage+1
+                        }
+                    }
+                }
+                alpha = (255.0*coverage.to_f64()/64.0).round_ties_even().to_u8()
+            }
+            let amount = (((x-art.x)*art.dx+(y-art.y)*art.dy)/(art.dx*art.dx+art.dy*art.dy)).max(0.0).min(1.0)
+            for c in 0..3 {
+                let a = art.colors[c].to_f64()
+                let b = art.colors[3+c].to_f64()
+                pixels.push((a+(b-a)*amount).round_ties_even().to_u8())
+            }
+            pixels.push(alpha)
+        }
+    }
+    let .Ok(png) = try image.png_encode(image.Image { w: size, h: size, pixels }) else {
+        fail problem("PNG encoding failed")
+    }
+    move png
+}
+
+@target(os: "windows")
+extern service Resources {
+    fn begin(@ptr path: [u16], delete: i32) -> u64 = "BeginUpdateResourceW"
+    fn update(handle: u64, kind: u64, key: u64, language: u16, @ptr data: [u8], len: u32) -> i32 = "UpdateResourceW"
+    fn end(handle: u64, discard: i32) -> i32 = "EndUpdateResourceW"
+}
+
+fn embed(exe: str, images: Vec<Vec<u8>>, group: [u8]) needs { Resources } fails { std.sys.IoError } {
+    let path = std.utf16.utf8_to_utf16(exe)
+    path.push(0)
+    let handle = Resources.begin(path,0)
+    if handle == 0 { fail problem("Cannot open $exe for icon updates") }
+    for i in 0..images.len() {
+        let png = images[i]
+        if Resources.update(handle,3,i+1,0,png,png.len().to_u32()) == 0 {
+            let _ = Resources.end(handle,1)
+            fail problem("Cannot update RT_ICON in $exe")
+        }
+    }
+    if Resources.update(handle,14,1,0,group,group.len().to_u32()) == 0 {
+        let _ = Resources.end(handle,1)
+        fail problem("Cannot update RT_GROUP_ICON in $exe")
+    }
+    if Resources.end(handle,0) == 0 { fail problem("Cannot save icons in $exe") }
+}
+
+fn icon(path: str, executables: [str]) needs { std.sys.Fs, Resources } fails { std.sys.IoError } {
+    let art = artwork(std.sys.Fs.read("assets/orvia.svg")?)?
+    if !path.ends_with(".ico") {
+        if executables.len() != 0 { fail problem("Only .ico files can be embedded in executables") }
+        std.sys.Fs.write_atomic(path,icon_png(art,1024)?)?
+        return
+    }
+    let sizes = [16u32,20,24,32,40,48,64,128,256]
+    let directory = Vec.new<u8>()
+    directory.push_u16_le(0)
+    directory.push_u16_le(1)
+    directory.push_u16_le(sizes.len().to_u16())
+    let group = directory.clone()
+    let images = Vec.new<Vec<u8>>()
+    let offset = 6u64+sizes.len()*16
+    for i in 0..sizes.len() {
+        let size = sizes[i]
+        let png = icon_png(art,size)?
+        let entry = Vec.new<u8>()
+        entry.push((size%256).to_u8())
+        entry.push((size%256).to_u8())
+        entry.push_u16_le(0)
+        entry.push_u16_le(1)
+        entry.push_u16_le(32)
+        entry.push_u32_le(png.len().to_u32())
+        directory.push_bytes(entry)
+        directory.push_u32_le(offset.to_u32())
+        group.push_bytes(entry)
+        group.push_u16_le((i+1).to_u16())
+        offset = offset+png.len()
+        images.push(move png)
+    }
+    for png in images { directory.push_bytes(png) }
+    std.sys.Fs.write_atomic(path,directory)?
+    if std.os.target() is .Windows {
+        for exe in executables { embed(exe,images,group)? }
+    } else if executables.len() != 0 { fail problem("Embedding icons requires Windows") }
+}
+
+test "icon rendering retains the transparent center and the outer stroke" {
+    provide { std.sys.SystemFs } {
+        let art = artwork(std.sys.Fs.read("assets/orvia.svg")?)?
+        let png = icon_png(art,64)?
+        let .Ok(img) = try image.decode(png,image.Caps.default()) else { assert false; return }
+        assert img.w == 64 && img.h == 64
+        assert img.pixels[(32*64+32)*4+3] == 0
+        assert img.pixels[(32*64+6)*4+3] == 255
+    }
+}

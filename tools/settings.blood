@@ -1,0 +1,73 @@
+namespace tooling
+
+// Edit only the fields the test needs, preserving unfamiliar settings.
+// Compare objects by key so serialization order does not affect a verdict.
+fn document(text: str) -> std.json.Value fails { std.sys.IoError } {
+    let .Ok(value) = try std.json.decode<std.json.Value>(text) else { fail problem("Invalid JSON report") }
+    ensure(value is .Object { .. },"Expected a JSON object")?
+    move value
+}
+
+fn field(obj: std.json.Value, key: str) -> std.json.Value fails { std.sys.IoError } {
+    let .Ok(value) = try obj.get(key) else { fail problem("Missing '$key' in test data") }
+    move value
+}
+
+fn unsigned(obj: std.json.Value, key: str) -> u64 fails { std.sys.IoError } {
+    number(std.json.encode(field(obj,key)?))?
+}
+
+fn matches_fields(actual: std.json.Value, expected: std.json.Value, except: [str]) -> bool {
+    let .Object { keys, values } = expected else { return false }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if one_of(key,except) { continue }
+        let .Ok(value) = try actual.get(key) else { return false }
+        if values.get(i) != value { return false }
+    }
+    true
+}
+
+fn same_except(actual: std.json.Value, expected: std.json.Value, except: [str]) -> bool {
+    matches_fields(actual,expected,except) && matches_fields(expected,actual,except)
+}
+
+fn update_fields(obj: std.json.Value, changes: std.json.Value) -> std.json.Value fails { std.sys.IoError } {
+    let .Object { keys, values } = obj else { fail problem("Expected a JSON document") }
+    let .Object { keys: names, values: data } = changes else { fail problem("Expected JSON fields") }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        out.push(key,changes.get(key) ?? values.get(i).clone())
+    }
+    for i in 0..names.len() {
+        let key = names.get(i)
+        if (try obj.get(key)) is .Err(_) { out.push(key,data.get(i)) }
+    }
+    out.finish()
+}
+
+fn change_settings(dir: str, changes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/settings.json"
+    let result = update_fields(document(read(path)?)?,document(changes)?)?
+    std.sys.Fs.write_atomic(path,std.json.encode(result))?
+}
+
+fn expect_setting(dir: str, key: str, expected: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = Deadline.after(5)
+    loop {
+        let saved = document(read("$dir/settings.json")?)?
+        if std.json.encode(saved.get(key) ?? .Null) == expected { return }
+        deadline.again("Expected $key = $expected in saved settings")?
+    }
+}
+
+test "test settings retain unknown values and distinguish false and null" {
+    let first = document(r#"{"future":[0,2],"mic":"default","stereo":false}"#)?
+    let changed = update_fields(first,document(r#"{"mic":null,"gain":100}"#)?)?
+    let expected = document(r#"{"gain":100,"mic":null,"stereo":false,"future":[0,2]}"#)?
+    assert(same_except(changed,expected,[]))
+    assert(!same_except(first,expected,[]))
+    assert(same_except(first,expected,["gain","mic"]))
+    assert(unsigned(changed,"gain")? == 100)
+}

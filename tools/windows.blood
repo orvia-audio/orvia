@@ -1,0 +1,135 @@
+namespace tooling
+
+fn wide(s: str) -> Vec<u16> {
+    let text = std.utf16.utf8_to_utf16(s)
+    text.push(0)
+    move text
+}
+
+@target(os: "windows")
+extern service Signatures {
+    fn query(kind: u32, @ptr file: [u16], contents: u32, formats: u32, flags: u32,
+        mut encoding: u32, content: u64, format: u64, mut store: u64, mut msg: u64, context: u64) -> i32 = "CryptQueryObject"
+    fn param(msg: u64, param: u32, index: u32, @ptr mut buffer: [u8], mut size: u32) -> i32 = "CryptMsgGetParam"
+    fn find(store: u64, encoding: u32, flags: u32, kind: u32, @ptr info: [u8], previous: u64) -> u64 = "CertFindCertificateInStore"
+    fn property(cert: u64, kind: u32, @ptr mut bytes: [u8], mut size: u32) -> i32 = "CertGetCertificateContextProperty"
+    fn release(cert: u64) -> i32 = "CertFreeCertificateContext"
+    fn close_msg(msg: u64) -> i32 = "CryptMsgClose"
+    fn close_store(store: u64, flags: u32) -> i32 = "CertCloseStore"
+}
+
+// Match the actual issuer and serial of the signer, not an arbitrary
+// certificate bundled alongside it. This never grants the test key trust.
+fn signer_matches(path: str, expected: str) -> bool needs { Signatures } {
+    let store = 0u64
+    let msg = 0u64
+    let encoding = 0u32
+    // CERT_QUERY_OBJECT_FILE, signed PKCS#7 (CAT) or embedded (SYS), binary.
+    if Signatures.query(1,wide(path),0x500,2,0,mut encoding,0,0,mut store,mut msg,0) == 0 { return false }
+    defer { let _ = Signatures.close_msg(msg) }
+    defer { let _ = Signatures.close_store(store,0) }
+    let info: [u8;8192] = [0;8192]
+    let size = info.len().to_u32()
+    if Signatures.param(msg,7,0,mut info,mut size) == 0 { return false } // CMSG_SIGNER_CERT_INFO_PARAM
+    let cert = Signatures.find(store,encoding,0,11 << 16,info,0) // CERT_FIND_SUBJECT_CERT
+    if cert == 0 { return false }
+    defer { let _ = Signatures.release(cert) }
+    let hash: [u8;32] = [0;32]
+    size = 32
+    Signatures.property(cert,107,mut hash,mut size) != 0 && size == 32 && std.enc.hex_32(hash) == expected
+}
+
+fn verify_driver(folder: str) needs { std.sys.Fs, Signatures } fails { std.sys.IoError } {
+    let cert = digest(std.sys.Fs.read("$folder/Orvia-Test.cer")?)
+    for name in ["OrviaAudio.sys","OrviaAudio.cat"] {
+        if !signer_matches("$folder/package/$name",cert) {
+            fail problem("Build and test-sign the SYS and CAT together before packaging ($name)")
+        }
+    }
+}
+
+fn runtime() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(redist) = std.sys.Env.var("VCToolsRedistDir") else {
+        fail problem("Run in an x64 Native Tools Command Prompt")
+    }
+    for item in std.sys.Fs.list("$redist/x64")? {
+        if item.name.starts_with("Microsoft.VC") && item.name.ends_with(".CRT") {
+            let path = "$redist/x64/${item.name}/vcruntime140.dll"
+            if std.sys.Fs.exists(path)? { return std.sys.Fs.resolve(path)? }
+        }
+    }
+    fail problem("Cannot find the x64 Visual C++ runtime")
+}
+
+fn windows_package(lab: bool) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Resources, Signatures
+} fails { std.sys.IoError } {
+    let work = "target/installer"
+    let dist = if lab { "dist/lab" } else { "dist" }
+    let bin = "target/release"
+    let suffix = if lab { "-test" } else { "" }
+    let dll = runtime()?
+    for directory in [work.clone(),dist.clone(),bin.clone()] { std.sys.Fs.make_dir_all(directory)? }
+    let release = version()?
+    let msi_version = product_version(release,MSI_SERIES)?
+    let name = "Orvia-$release-windows-x64$suffix.msi"
+    let cmd = command(["wix","build","-arch","x64","-d","Runtime=$dll","-d","AppVersion=$release",
+        "-d","ProductVersion=$msi_version","-d","Work=$work","-d","Dist=$dist","-d","Bin=$bin",
+        "-d","Icon=$work/orvia.ico","-intermediateFolder","$work/wix$suffix","-pdbtype","none",
+        "-out","$dist/$name","installer/Orvia.wxs"])
+    if lab {
+        verify_driver("target/driver")?
+        add(mut cmd,["-d","LabDriver=1","-d","Driver=target/driver/package"])
+        run(["cl.exe","/nologo","/std:c++17","/O2","/EHsc","/MT","/DUNICODE","/D_UNICODE",
+            "/Fo$work/device.obj","/Fe$work/orvia-device.exe","installer/device.cpp",
+            "/link","setupapi.lib","newdev.lib","cfgmgr32.lib"])?
+    }
+    std.sys.Fs.write_atomic("$dist/THIRD-PARTY-NOTICES.txt",notices(release,lab)?)?
+    prepare_audio(false)?
+    run(["blood","--frozen","build","engine.main","--opt","3","-o","$bin/orvia-engine.exe"])?
+    run(["blood","--frozen","build","orvia.main","--opt","3","-o","$bin/orvia.exe"])?
+    icon("$work/orvia.ico",["$bin/orvia-engine.exe","$bin/orvia.exe"])?
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let _ = capture(cmd)?
+    let files: Vec<str> = [name,"THIRD-PARTY-NOTICES.txt"]
+    if lab {
+        std.sys.Fs.write_atomic("$dist/Orvia-Test.cer",std.sys.Fs.read("target/driver/Orvia-Test.cer")?)?
+        files.push("Orvia-Test.cer")
+    }
+    let sums = ""
+    for file in files {
+        let hash = digest(std.sys.Fs.read("$dist/$file")?)
+        sums.push("$hash  $file\r\n")
+    }
+    std.sys.Fs.write_atomic("$dist/SHA256SUMS.txt",sums)?
+}
+
+fn extract_msi(msi: str, work: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    run(["wix","msi","decompile","-x","$work/unpacked","-o","$work/package.wxs",msi.clone()])?
+    let release = version()?
+    let product = product_version(release,MSI_SERIES)?
+    let source = std.sys.Fs.read("$work/package.wxs")?
+    let nodes = tags(source)?
+    let package = false
+    for node in nodes {
+        if node.named(source,"Package") {
+            package = attribute(node,source,"Name")? == "Orvia $release" && attribute(node,source,"Version")? == product
+        }
+    }
+    if !package { fail problem("The MSI does not match the application version or installer series") }
+    for name in ["orvia.exe","orvia-engine.exe","vcruntime140.dll","THIRD-PARTY-NOTICES.txt"] {
+        let id = ""
+        for node in nodes {
+            if node.named(source,"File") && attribute(node,source,"Name")? == name {
+                if id != "" { fail problem("Duplicate MSI file $name") }
+                id = attribute(node,source,"Id")?
+            }
+        }
+        if id == "" || id.contains("/") || id.contains("\\") || id.contains("..") {
+            fail problem("Missing or invalid MSI file $name")
+        }
+        let _ = std.sys.Fs.copy_file("$work/unpacked/File/$id","$work/$name")?
+    }
+    if !std.sys.Fs.exists("$work/unpacked/Icon/Orvia.ico")? { fail problem("Missing app icon") }
+}

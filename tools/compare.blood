@@ -1,0 +1,327 @@
+namespace tooling
+
+// The same f32le stereo inputs go to each process. Only the child times
+// its DSP loop. Keep decoding, file I/O and comparisons outside it.
+priv const FRAMES: u64 = 1400*480
+
+@target(os: "windows", os: "linux")
+extern service Affinity {
+    @target(os: "windows") fn windows(process: u64, mask: u64) -> i32 = "SetProcessAffinityMask"
+    @target(os: "linux") fn linux(pid: i32, size: u64, @ptr mask: [u64]) -> i32 = "sched_setaffinity"
+}
+
+fn pin(cpu: u64) needs { Affinity } fails { std.sys.IoError } {
+    match std.os.target() {
+        .Windows => {
+            ensure(cpu < 64,"Use a CPU in the current processor group")?
+            ensure(Affinity.windows(std.u64.MAX,1u64 << cpu) != 0,"Cannot pin to CPU $cpu")?
+        }
+        .Linux => {
+            let mask: [u64;16] = [0;16]
+            ensure(cpu < 1024,"CPU number outside the supported affinity mask")?
+            mask[cpu/64] = 1u64 << (cpu%64)
+            ensure(Affinity.linux(0,128,mask) == 0,"Cannot pin to CPU $cpu")?
+        }
+        _ => fail problem("CPU pinning unavailable on this platform")
+    }
+}
+
+fn modes(source: str) -> str {
+    match source {
+        "keyboard" => "off off-tone dfn dfn-limit dfn-dry dfn-ramp rnnoise webrtc"
+        "air-conditioner" | "silence" => "dfn rnnoise webrtc"
+        "stereo" => "off-tone off-average-tone dfn dfn-average dfn-limit dfn-ramp rnnoise rnnoise-average webrtc webrtc-average"
+        _ => "dfn dfn-ramp rnnoise webrtc"
+    }
+}
+
+fn sample32(data: [u8], i: u64) -> f64 { f32.from_bits(std.bytes.load_u32_le(data,i*4)).to_f64() }
+
+fn decode_sample(work: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    run(["ffmpeg","-nostdin","-y","-v","error","-i","docs/samples/$name.flac",
+        "-ar","48000","-ac","2","-f","f32le","$work/decoded"])?
+    std.sys.Fs.read("$work/decoded")?
+}
+
+fn mono_input(work: str, inputs: str, name: str) -> Vec<u8> needs {
+    std.sys.Fs, std.sys.Process
+} fails { std.sys.IoError } {
+    let bytes = if inputs == "" { decode_sample(work,"$name-original")? } else { std.sys.Fs.read("$inputs/$name.raw")? }
+    ensure(bytes.len() == FRAMES*8,"Expected 14 seconds of stereo f32le audio in $name")?
+    for i in 0..FRAMES {
+        let x = sample32(bytes,i*2)
+        if x != sample32(bytes,i*2+1) || !x.is_finite() { fail problem("Invalid mono source $name") }
+    }
+    move bytes
+}
+
+fn stage_inputs(work: str, inputs: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let keyboard = mono_input(work,inputs,"keyboard")?
+    let air = mono_input(work,inputs,"air-conditioner")?
+    let stereo = Vec.with_capacity<u8>(FRAMES*8)
+    let split = Vec.with_capacity<u8>(FRAMES*8)
+    for i in 0..FRAMES {
+        let left = std.bytes.load_u32_le(keyboard,i*8)
+        let right = std.bytes.load_u32_le(air,i*8+4)
+        stereo.push_u32_le(left)
+        stereo.push_u32_le(right)
+        let block = i/480
+        if (block >= 205 && block < 535) || (block >= 1200 && block < 1300) {
+            split.push_u32_le(left)
+            split.push_u32_le(right)
+        } else if (block >= 601 && block < 695) || (block >= 704 && block < 760) {
+            split.push_u32_le(0)
+            split.push_u32_le(if block < 695 { 0x80000000 } else { 0 }) // include negative zero
+        } else {
+            split.push_u32_le(if block >= 930 && block < 975 { 0 } else { left })
+            split.push_u32_le(std.bytes.load_u32_le(keyboard,i*8+4))
+        }
+    }
+    let names = ["keyboard","air-conditioner","stereo","split","silence"]
+    let sources = [keyboard,air,stereo,split,Vec.zeroed_u8(FRAMES*8)]
+    let hashes = Vec.new<str>()
+    for i in 0..names.len() {
+        std.sys.Fs.write_atomic("$work/${names[i]}",sources[i])?
+        hashes.push("\"${names[i]}\":\"${digest(sources[i])}\"")
+    }
+    "{${std.text.join(hashes,",")}}"
+}
+
+fn render(exe: str, input: str, mode: str, metered: bool, dest: str) -> Vec<u64> needs {
+    std.sys.Fs, std.sys.Process
+} fails { std.sys.IoError } {
+    remove(dest)?
+    remove("$dest.meters")?
+    let cmd = command([exe.clone(),input.clone(),dest.clone(),mode.clone()])
+    if !metered { std.sys.arg(mut cmd,"unmetered") }
+    cmd.timeout_ns = 90*SECOND
+    let times = std.text.split_whitespace(capture(cmd)?)
+    ensure(times.len() == 2,"Expected p50 and p99 from $exe")?
+    let median = number(times[0])?
+    let tail = number(times[1])?
+    ensure(median > 0 && tail >= median,"Invalid timing from $exe on $mode")?
+    ensure(std.sys.Fs.stat(dest)?.len == FRAMES*8,"Wrong output length for $mode")?
+    if metered { ensure(std.sys.Fs.stat("$dest.meters")?.len == 1400*5*4,"Wrong meter count for $mode")? }
+    [median,tail]
+}
+
+@derive(std.Json)
+struct Listening {
+    source: str, mode: str, delay_frames: u64, reduction_db: f64, listening_snr_db: f64
+}
+
+fn two_digits(x: f64) -> str {
+    let units = (x.abs()*100.0).round_ties_even().to_u64()
+    let sign = if x < 0.0 { "-" } else { "" }
+    "$sign${units/100}.${units/10%10}${units%10}"
+}
+
+// The listening examples already compensate for latency. Never realign a
+// changed filter. Delays and reductions are the original Windows measurements.
+fn verify_audio(work: str, exe: str) -> Vec<Listening> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let results = Vec.new<Listening>()
+    for name in ["keyboard","air-conditioner"] {
+        let input = std.sys.Fs.read("$work/$name")?
+        let before = 0.0f64
+        for i in 48000..96000 {
+            let value = sample32(input,i*2)
+            before = before+value*value
+        }
+        for method in ["deepfilternet3","rnnoise","webrtc"] {
+            let delay = match method { "deepfilternet3" => 1440u64, "rnnoise" => 480u64, _ => 330u64 }
+            let reference: f64 = if name == "keyboard" {
+                match method { "deepfilternet3" => 30.46, "rnnoise" => 38.88, _ => 23.15 }
+            } else {
+                match method { "deepfilternet3" => 46.64, "rnnoise" => 50.42, _ => 17.68 }
+            }
+            let mode = if method == "deepfilternet3" { "dfn" } else { method.clone() }
+            let _ = render(exe,"$work/$name",mode,true,"$work/rendered")?
+            let stereo = std.sys.Fs.read("$work/rendered")?
+            let published = decode_sample(work,"$name-$method")?
+            ensure(published.len() == input.len(),"Unexpected listening sample length")?
+            let noise = 0.0f64
+            let signal = 0.0f64
+            let error = 0.0f64
+            for i in 0..FRAMES {
+                let x = sample32(stereo,2*i)
+                if x != sample32(stereo,2*i+1) || x.abs() > 1.0 { fail problem("Invalid output for $name/$method") }
+                if i < delay { continue }
+                let j = i-delay
+                let y = sample32(published,2*j)
+                if j >= 48000 && j < 96000 { noise = noise+x*x }
+                signal = signal+y*y
+                error = error+(x-y)*(x-y)
+            }
+            let reduction = 10.0*(before/noise.max(1e-30)).log10()
+            let snr = 10.0*(signal/error.max(1e-30)).log10()
+            line("$name $method: ${two_digits(reduction)} dB noise reduction, ${two_digits(snr)} dB SNR vs. listening sample")?
+            ensure(reduction.is_finite() && snr.is_finite() && (reduction-reference).abs() <= 0.1 && snr >= 28.0,
+                "Unexpected output at the original delay for $name/$method")?
+            results.push(Listening { source: name.clone(), mode: method.clone(), delay_frames: delay,
+                reduction_db: reduction, listening_snr_db: snr })
+        }
+    }
+    move results
+}
+
+@derive(Copy, std.Json)
+struct Difference {
+    max: f64, rms: f64, snr_db: Option<f64>
+}
+
+fn difference(a: [u8], b: [u8]) -> Difference fails { std.sys.IoError } {
+    ensure(a.len() != 0 && a.len() == b.len() && a.len()%4 == 0,"Mismatched output lengths")?
+    let peak = 0.0f64
+    let energy = 0.0f64
+    let squared = 0.0f64
+    for i in 0..a.len()/4 {
+        let x = sample32(a,i)
+        let error = x-sample32(b,i)
+        squared = squared+error*error
+        peak = peak.max(error.abs())
+        energy = energy+x*x
+    }
+    ensure(squared.is_finite() && energy.is_finite(),"Non-finite output")?
+    let snr: Option<f64> = if squared != 0.0 && energy > 0.0 { .Some(10.0*(energy/squared).log10()) } else { .None }
+    Difference { max: peak, rms: (squared/(a.len()/4).to_f64()).sqrt(), snr_db: snr }
+}
+
+// Limits apply to the 14 second fixtures. Synthetic tests use independent
+// per-filter tolerances for larger transients.
+fn Difference.verify(d: Difference, source: str, mode: str, kind: str) fails { std.sys.IoError } {
+    if d.max == 0.0 { return }
+    let exact = source == "silence" || mode.starts_with("off") || mode == "dfn-dry"
+    ensure(!exact && d.max <= 1e-5 && (d.snr_db ?? 0.0) >= 100.0,
+        "$source/$mode $kind outside reference tolerance: max ${d.max}, SNR ${d.snr_db}")?
+}
+
+@derive(std.Json)
+struct Comparison { source: str, mode: str, pcm: Difference, meters: Difference }
+
+fn compare_outputs(work: str, builds: [str], verify: bool) -> Vec<Comparison> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let results = Vec.new<Comparison>()
+    for name in ["keyboard","air-conditioner","stereo","split","silence"] {
+        for method in std.text.split_whitespace(modes(name)) {
+            for i in 0..builds.len() {
+                let _ = render(builds[i],"$work/$name",method,true,"$work/$i")?
+                if name == "split" || name == "stereo" {
+                    let _ = render(builds[i],"$work/$name",method,false,"$work/unmetered")?
+                    ensure(std.sys.Fs.read("$work/$i")? == std.sys.Fs.read("$work/unmetered")?,
+                        "Meters changed $name/$method on ${builds[i]}")?
+                }
+            }
+            let pcm = difference(std.sys.Fs.read("$work/0")?,std.sys.Fs.read("$work/1")?)?
+            let meters = difference(std.sys.Fs.read("$work/0.meters")?,std.sys.Fs.read("$work/1.meters")?)?
+            line("$name $method  peak ${pcm.max}  RMS ${pcm.rms}  meters ${meters.max}")?
+            if verify {
+                pcm.verify(name,method,"pcm")?
+                meters.verify(name,method,"meters")?
+            }
+            results.push(Comparison { source: name.clone(), mode: method.clone(), pcm: pcm, meters: meters })
+        }
+    }
+    move results
+}
+
+fn median(values: [u64]) -> f64 {
+    let sorted = Vec.new<u64>()
+    for x in values { sorted.push(x) }
+    sorted.sort_u64()
+    let n = sorted.len()
+    (sorted[(n-1)/2].to_f64()+sorted[n/2].to_f64())*0.5
+}
+
+@derive(std.Json)
+struct Timing {
+    source: str, mode: str, metered: bool,
+    runs_ns: Vec<Vec<Vec<u64>>>, medians_ns: Vec<Vec<f64>>
+}
+
+fn timings(work: str, builds: [str], rounds: u64) -> Vec<Timing> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let results = Vec.new<Timing>()
+    for name in ["keyboard","stereo"] {
+        for method in ["off","off-tone","dfn","rnnoise","webrtc"] {
+            for observe in [false,true] {
+                let runs = Vec.new<Vec<Vec<u64>>>()
+                for _ in builds { runs.push(Vec.new()) }
+                for r in 0..rounds {
+                    for j in 0..builds.len() {
+                        let i = if r%2 == 0 { j } else { builds.len()-j-1 }
+                        runs[i].push(render(builds[i],"$work/$name",method,observe,"$work/timed")?)
+                    }
+                }
+                let summary = Vec.new<Vec<f64>>()
+                let kind = if observe { "metered" } else { "hidden" }
+                let message = "$name $method $kind"
+                for row in runs {
+                    let p50 = Vec.new<u64>()
+                    let p99 = Vec.new<u64>()
+                    for pair in row { p50.push(pair[0]); p99.push(pair[1]) }
+                    let a = median(p50)
+                    let b = median(p99)
+                    summary.push([a,b])
+                    message = "$message  ${two_digits(a/1000.0)}/${two_digits(b/1000.0)} us"
+                }
+                line(message)?
+                results.push(Timing { source: name.clone(), mode: method.clone(), metered: observe,
+                    runs_ns: move runs, medians_ns: move summary })
+            }
+        }
+    }
+    move results
+}
+
+@derive(std.Json)
+struct BenchResults {
+    @std.Json(raw: true) inputs_sha256: str
+    cpu: Option<u64>
+    builds_sha256: Vec<str>
+    @std.Json(omit_empty: true) listening: Vec<Listening> = Vec.new()
+    @std.Json(omit_empty: true) comparisons: Vec<Comparison> = Vec.new()
+    @std.Json(omit_empty: true) timings: Vec<Timing> = Vec.new()
+}
+
+fn compare_audio(rest: [str]) needs {
+    Affinity, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let args = Args.parse(rest,["--verify"],["--reference","--inputs","--pin","--rounds","--output"])?
+    args.count(1,"compare MEASURE [--reference PATH] [--verify] [--rounds N] [--pin CPU] [--inputs DIR] [--output JSON]")?
+    let rounds = number(args.get("--rounds","8"))?
+    let verify = args.has("--verify")
+    ensure(rounds > 0 || args.has("--reference") || verify,"Provide a reference, verify the samples, or request timing runs")?
+    let cpu: Option<u64> = .None
+    if args.has("--pin") {
+        let n = number(args.get("--pin",""))?
+        pin(n)?
+        cpu = .Some(n)
+    }
+    let builds = Vec.new<str>()
+    if args.has("--reference") { builds.push(std.sys.Fs.resolve(args.get("--reference",""))?) }
+    let exe = std.sys.Fs.resolve(args.positional[0])?
+    builds.push(exe.clone())
+    let hashes = Vec.new<str>()
+    for exe in builds { hashes.push(digest(std.sys.Fs.read(exe)?)) }
+    let work = scratch("target")?
+    defer discard_tree(work)
+    let inputs = stage_inputs(work,args.get("--inputs",""))?
+    let data = BenchResults { inputs_sha256: move inputs, cpu: cpu, builds_sha256: move hashes }
+    if verify { data.listening = verify_audio(work,exe)? }
+    if builds.len() == 2 { data.comparisons = compare_outputs(work,builds,verify)? }
+    if rounds > 0 { data.timings = timings(work,builds,rounds)? }
+    if args.has("--output") { std.sys.Fs.write_atomic(args.get("--output",""),"${std.json.encode(data)}\n")? }
+}
+
+test "paired fixture tolerances, finite samples and median" {
+    assert(median([2,10,3,1]) == 2.5)
+    assert(median([10,1,3]) == 3.0)
+    let delta = Difference { max: 1e-6, rms: 1e-7, snr_db: .Some(105.0) }
+    assert((try delta.verify("keyboard","dfn","pcm")) is .Ok(_))
+    assert((try delta.verify("keyboard","off","pcm")) is .Err(_))
+    assert((try difference([0,0,0,0],[0,0,128,127])) is .Err(_))
+}

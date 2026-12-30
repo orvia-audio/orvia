@@ -1,0 +1,251 @@
+namespace tooling
+
+struct Control {
+    mode: str = "off", gain: u64 = 100, mono: bool = false, monitor: bool = false
+}
+
+fn controls() -> Vec<Control> {
+    [Control {}, Control { gain: 50, monitor: true }, Control { mono: true, monitor: true },
+        Control { mode: "deepfilternet3", monitor: true }, Control { mode: "rnnoise" },
+        Control { mode: "webrtc", mono: true, monitor: true }, Control { gain: 0 }, Control { gain: 150 }]
+}
+
+fn Control.configure(c: Control, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = r#"{"input":"pulseaudio:test_microphone","output":"pulseaudio:orvia_output","receiver":"pulseaudio:orvia_microphone","monitor":"pulseaudio:test_headphones","check_updates_automatically":false}"#
+    let suppress = c.mode != "off"
+    let filter = if suppress { c.mode.clone() } else { "deepfilternet3" }
+    let channels = if c.mono { "average" } else { "stereo" }
+    let change = "{\"suppress_noise\":$suppress,\"noise_method\":\"$filter\",\"gain_percent\":${c.gain},\"mixing\":\"$channels\",\"monitor_enabled\":${c.monitor}}"
+    let settings = update_fields(document(base)?,document(change)?)?
+    std.sys.Fs.write_atomic("$dir/settings.json",std.json.encode(settings))?
+}
+
+fn Control.check(c: Control, dir: str, info: RouteInfo, plot: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure(info.message.contains("Streaming") && info.monitoring == c.monitor && (info.monitor_error ?? "") == "",
+        "Unexpected route or monitor state")?
+    let .Ok(log) = try std.json.decode<Vec<LogRow>>(read("$dir/engine-log.json")?) else { fail problem("Invalid engine log") }
+    let actual = ""
+    for row in log {
+        let .Ok(event) = try document(row.event) else { continue }
+        let .Ok(noise) = try event.get("noise") else { continue }
+        actual = match noise { .Null => "off", .Str { value } => value.clone(), _ => "invalid" }
+    }
+    ensure(actual == c.mode,"Expected ${c.mode} in engine log, got $actual")?
+    if !plot {
+        ensure(info.spectrum is .None && info.signal.peaks.len() > 0,"Expected a waveform without spectrum data")?
+        return
+    }
+    let .Some(spectrum) = info.spectrum else { fail problem("Missing spectrum") }
+    ensure(spectrum.bands.len() == 72,"Missing spectrum bands")?
+    if c.mode == "off" {
+        if c.gain > 0 {
+            let peak = spectrum.peak_hz ?? 0
+            ensure(peak >= 878 && peak <= 882,"Expected the stronger 880 Hz tone, measured $peak")?
+        } else {
+            ensure(spectrum.peak_hz is .None,"Spectrum peak remained after mute")?
+            for level in spectrum.bands { ensure(level == 0,"Spectrum remained active after mute")? }
+        }
+    }
+}
+
+fn tone_pair() -> Vec<u8> {
+    // Both channels complete an integral number of cycles in 100 ms.
+    let bytes = Vec.with_capacity<u8>(4800*8)
+    for i in 0..4800 {
+        bytes.push_u32_le((0.12*radians(440,i,48000).sin()).to_f32().to_bits())
+        bytes.push_u32_le((0.22*radians(880,i,48000).sin()).to_f32().to_bits())
+    }
+    move bytes
+}
+
+fn component(data: [u8], channel: u64, hz: u64) -> f64 {
+    let x = 0.0f64
+    let y = 0.0f64
+    for i in 0..4800 {
+        let sample = sample32(data,2*i+channel)
+        let angle = radians(hz,i,48000)
+        x = x+sample*angle.cos()
+        y = y+sample*angle.sin()
+    }
+    2.0*(x*x+y*y).sqrt()/4800.0
+}
+
+fn levels(data: [u8], c: Control) -> Vec<f64> fails { std.sys.IoError } {
+    ensure(data.len() == 4800*8,"Truncated control test block")?
+    let l = 0.0f64
+    let r = 0.0f64
+    for i in 0..4800 {
+        let a = sample32(data,2*i)
+        let b = sample32(data,2*i+1)
+        if !a.is_finite() || !b.is_finite() || a.abs() > 1.0001 || b.abs() > 1.0001 { fail problem("Invalid receiver samples") }
+        if c.mono && a != b { fail problem("The mono channels differ") }
+        l = l+a*a
+        r = r+b*b
+    }
+    let left = (l/2400.0).sqrt()
+    let right = (r/2400.0).sqrt()
+    let values = [left,right,component(data,0,440),component(data,1,880),component(data,0,880),component(data,1,440)]
+    if c.mode == "off" {
+        if c.mono {
+            ensure((values[2]-0.06).abs() < 0.008 && (values[3]-0.11).abs() < 0.008,"Unexpected mono amplitudes: ${values[0]}, ${values[1]}, ${values[2]}, ${values[3]}, ${values[4]}, ${values[5]}")?
+        } else {
+            let gain = c.gain.to_f64()/100.0
+            ensure((left-0.12*gain).abs() < 0.006 && (right-0.22*gain).abs() < 0.006 &&
+                values[4].max(values[5]) < 0.008 && (c.gain != 0 || l+r == 0.0),
+                "Unexpected stereo amplitudes at gain ${c.gain}: ${values[0]}, ${values[1]}, ${values[2]}, ${values[3]}, ${values[4]}, ${values[5]}")?
+        }
+    }
+    let result = Vec.new<f64>()
+    for v in values { result.push((v*1e7).round_ties_even()/1e7) }
+    move result
+}
+
+// Keep both pipes serviced in a single loop. Retain only the newest
+// complete 100 ms block plus any partial frame data across control steps.
+struct Loopback {
+    input: Vec<u8>
+    cursor: u64 = 0
+    received: std.bytes.Bytes = std.bytes.Bytes.new()
+    latest: Vec<u8> = Vec.new()
+    frames: u64 = 0
+    consumed: u64 = 0
+}
+
+fn Loopback.pump(mut stream: Loopback, mut player: std.sys.IoChild, mut receiver: std.sys.IoChild) fails { std.sys.IoError } {
+    let bytes = stream.input.len()
+    let written = try { player.write_some(stream.input[stream.cursor..bytes])? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0u64
+        std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
+    }
+    stream.cursor = (stream.cursor+written)%bytes
+    let count = try { receiver.read_stdout_within(mut stream.received,2000000)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return
+        std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
+    }
+    ensure(count != 0,"Audio receiver exited early")?
+    let n = stream.received.len()
+    let complete = (n-stream.consumed)/bytes
+    if complete > 0 {
+        let end = stream.consumed+complete*bytes
+        stream.latest.clear()
+        stream.latest.push_bytes(stream.received.view_range(end-bytes,end))
+        stream.frames = stream.frames+4800*complete
+        stream.consumed = end
+        if end >= bytes*8 {
+            stream.received.consume(end)
+            stream.consumed = 0
+        }
+    }
+}
+
+fn Loopback.ready(stream: Loopback) -> bool {
+    for i in 0..stream.latest.len()/4 {
+        if sample32(stream.latest,i) > 0.1 { return true }
+    }
+    false
+}
+
+fn stream_control_tests(g: Graph, label: str, cycles: u64, rows: std.os.Fd, mut engine: std.sys.IoChild) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let cmd = g.env.command(["pacat","-d","test_input","--raw","--latency-msec=20",
+        "--rate=48000","--channels=2","--format=float32le"])
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stdout = .Null
+    pipes.stderr = .Inherit
+    let player = std.sys.spawn_io(cmd,pipes)?
+    defer stop_child(move player)
+    let rec = g.env.command(["parec","-d","orvia_microphone","--raw","--latency-msec=20",
+        "--rate=48000","--channels=2","--format=float32le"])
+    rec.stderr = .Inherit
+    let receiver = spawn(rec)?
+    defer stop_child(move receiver)
+    let stream = Loopback { input: tone_pair() }
+    let first = Deadline.after(15)
+    while !stream.ready() {
+        ensure(std.perf.now_ns() < first.at,"No receiver audio")?
+        stream.pump(mut player,mut receiver)?
+    }
+    let steps = controls()
+    let dir = g.dir
+    for cycle in 0..cycles {
+        for i in 0..steps.len() {
+            let c = steps[i]
+            c.configure(dir)?
+            let plot = (cycle+i)%2 == 1
+            let observer = if plot { "spectrum" } else { "waveform" }
+            let spectrum = "$dir/observe-spectrum"
+            let waveform = "$dir/observe"
+            touch(if plot { spectrum.clone() } else { waveform.clone() })?
+            remove(if plot { waveform.clone() } else { spectrum.clone() })?
+            let prior = stream.frames
+            let until = Deadline.after(4)
+            while std.perf.now_ns() < until.at { stream.pump(mut player,mut receiver)? }
+            ensure(stream.frames-prior >= 3*48000,"Too few receiver frames")?
+            running(mut engine,"engine")?
+            let info = g.info()?
+            c.check(dir,info,plot)?
+            let pid = engine.pid()
+            let memory = read("/proc/$pid/smaps_rollup")?
+            let rss = memory_kib(memory,"Rss")?
+            let pss = memory_kib(memory,"Pss")?
+            let handles = std.sys.Fs.list("/proc/$pid/fd")?.len()
+            let mono = if c.mono { "1" } else { "0" }
+            let monitor = if c.monitor { "1" } else { "0" }
+            let row = "$label,${cycle+1},${i+1},${c.mode},${c.gain},$mono,$monitor,$observer"
+            row.push(",${info.missing_frames},${info.dropped_frames},$rss,$pss,$handles")
+            for value in levels(stream.latest,c)? { row.push(",$value") }
+            std.sys.Fs.write_all(rows,"$row\n")?
+            ensure(info.missing_frames == 0 && info.dropped_frames == 0,
+                "Interrupted audio at cycle ${cycle+1}, step ${i+1}")?
+        }
+        line("$label cycle ${cycle+1} frames ${stream.frames}")?
+    }
+    terminate(mut player)?
+    terminate(mut receiver)?
+}
+
+fn control_trial(exe: str, label: str, cycles: u64, rows: std.os.Fd) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock
+} fails { std.sys.IoError } {
+    let work = scratch(std.sys.temp_dir())?
+    defer discard_tree(work)
+    let g = graph(work)?
+    let servers = g.start(48000)?
+    defer servers.stop()
+    let _ = g.microphone(false)?
+    let _ = g.headphones()?
+    let initial = Control {}
+    initial.configure(g.dir)?
+    touch("${g.dir}/observe")?
+    let engine = g.env.start([std.sys.Fs.resolve(exe)?])?
+    defer stop_child(move engine)
+    g.stream(mut engine)?
+    let tested = try stream_control_tests(g,label,cycles,rows,mut engine)
+    let stopped = try g.stop_engine(mut engine)
+    tested?
+    stopped?
+}
+
+fn bench_controls(rest: [str]) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock
+} fails { std.sys.IoError } {
+    let args = Args.parse(rest,[],["--reference","--cycles","--output"])?
+    args.count(1,"bench-controls ENGINE --output CSV [--reference ENGINE] [--cycles N]")?
+    let cycles = number(args.get("--cycles","10"))?
+    ensure(cycles > 0 && args.has("--output"),"Provide a positive cycle count and --output CSV")?
+    let rows = std.sys.Fs.open(args.get("--output",""),.CreateNew)?
+    defer std.sys.Fs.close_quiet(move rows)
+    std.sys.Fs.write_all(rows,"build,cycle,step,mode,gain_percent,mono,monitor,observer,missing_frames,dropped_frames,rss_kib,pss_kib,open_fds,left_rms_x_sqrt2,right_rms_x_sqrt2,left_440,right_880,left_880,right_440\n")?
+    if args.has("--reference") { control_trial(args.get("--reference",""),"reference",cycles,rows)? }
+    control_trial(args.positional[0],"candidate",cycles,rows)?
+}
+
+test "stereo test fixture peak levels and mute check" {
+    let data = tone_pair()
+    let values = levels(data,Control {})?
+    assert(values[0] == 0.12 && values[1] == 0.22)
+    assert(values[4] == 0.0 && values[5] == 0.0)
+    assert((try levels(data,Control { gain: 0 })) is .Err(_))
+    assert((try levels(data,Control { mono: true })) is .Err(_))
+}

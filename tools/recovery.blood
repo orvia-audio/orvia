@@ -1,0 +1,121 @@
+namespace tooling
+
+@derive(Copy)
+enum MonitorState { Active, Off, Failed }
+
+fn Graph.route_state(g: Graph, guard: u64, message: str, state: MonitorState) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    let monitoring = state is .Active
+    let error = state is .Failed
+    let deadline = Deadline.after(10)
+    loop {
+        touch("${g.dir}/observe-summary")?
+        ensure(g.clients(.Sink(guard))? == 0,"Unexpected playback to fallback speakers")?
+        if exists("${g.dir}/status.json") {
+            let info = g.info()?
+            if info.message.contains(message) && info.monitoring == monitoring &&
+                ((info.monitor_error ?? "") != "") == error { return }
+        }
+        deadline.again("Expected '$message' with monitoring=$monitoring and error=$error, got ${report(g.dir).message}")?
+    }
+}
+
+fn loaded_module(modules: str, option: str) -> str fails { std.sys.IoError } {
+    for row in std.text.split(modules,"\n") {
+        let tokens = std.text.split_whitespace(row)
+        if one_of(option,tokens) { return tokens[0].clone() }
+    }
+    fail problem("Module not found for $option")
+}
+
+fn Graph.unload(g: Graph, id: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    g.exec(["pactl","unload-module",id.clone()])?
+}
+
+fn recovery(g: Graph, a: Audition, mic: str, phones: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    // The selected output may disappear while the default speaker is
+    // available. Catch even brief reroutes by recording it continuously.
+    g.exec(["pactl","load-module","module-null-sink","sink_name=test_guard"])?
+    g.exec(["pactl","set-default-sink","test_guard"])?
+    let guard = g.device("sinks","test_guard")?.index
+    change_settings(g.dir,r#"{"monitor_enabled":true,"suppress_noise":false,"gain_percent":100,"low_cut_hz":0,"compressor_ratio":1}"#)?
+    g.route_state(guard,"Streaming",.Active)?
+    let file = "${g.work}/guard.raw"
+    let watcher = g.record("test_guard.monitor",file,true)?
+    defer stop_child(move watcher)
+    let marker = pcm16(750,1300.0,48000,1)
+    let signal = Vec.with_capacity<u8>(marker.len()*90)
+    for _ in 0..90 { signal.push_bytes(marker) }
+    let source = "${g.work}/continuous.raw"
+    std.sys.Fs.write_atomic(source,signal)?
+    let generator = g.play("test_input",source,48000,false)?
+    defer stop_child(move generator)
+    ensure(headphones_rms(g,a,.Monitor)? > 150.0,"Silent monitor before disconnect")?
+    g.unload(phones)?
+    g.route_state(guard,"Streaming",.Failed)?
+    let _ = g.headphones()?
+    g.route_state(guard,"Streaming",.Active)?
+    g.unload(mic)?
+    g.route_state(guard,"Selected microphone is disconnected",.Off)?
+    let _ = g.microphone(true)?
+    g.route_state(guard,"Streaming",.Active)?
+    change_settings(g.dir,r#"{"output":"pulseaudio:test_guard"}"#)?
+    g.route_state(guard,"Selected virtual output is disconnected",.Off)?
+    change_settings(g.dir,r#"{"output":"pulseaudio:orvia_output"}"#)?
+    g.route_state(guard,"Streaming",.Active)?
+    let modules = g.run(["pactl","list","short","modules"])?
+    g.unload(loaded_module(modules,"source_name=orvia_microphone")?)?
+    g.route_state(guard,"Streaming",.Failed)?
+    g.unload(loaded_module(modules,"sink_name=orvia_output")?)?
+    g.route_state(guard,"Selected virtual output is disconnected",.Off)?
+    g.exec(["pactl","load-module","module-null-sink","sink_name=orvia_output","rate=48000","channels=2"])?
+    g.route_state(guard,"Streaming",.Failed)?
+    g.exec(["pactl","load-module","module-remap-source","master=orvia_output.monitor",
+        "source_name=orvia_microphone","channels=2"])?
+    g.route_state(guard,"Streaming",.Active)?
+    ensure(headphones_rms(g,a,.Monitor)? > 150.0,"Silent monitor after recovery")?
+    running(mut generator,"generator")?
+    running(mut watcher,"guard monitor")?
+    terminate(mut generator)?
+    terminate(mut watcher)?
+    let samples = std.sys.Fs.read(file)?
+    ensure(samples.len() >= 96000*4 && samples.len()%8 == 0,"Short guard recording")?
+    for i in 0..samples.len()/4 {
+        if sample32(samples,i) != 0.0 { fail problem("Fallback speaker received audio at sample $i") }
+    }
+    change_settings(g.dir,r#"{"monitor_enabled":false}"#)?
+    g.route_state(guard,"Streaming",.Off)?
+    line("Device removal, recovery, output selection and silent fallback passed")?
+}
+
+fn Graph.wait_input(g: Graph, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = Deadline.after(10)
+    loop {
+        touch("${g.dir}/observe-summary")?
+        if report(g.dir).message.contains("Streaming · $name →") { return }
+        deadline.again("Default input did not switch to $name")?
+    }
+}
+
+fn check_default_input(g: Graph, mut engine: std.sys.IoChild, pulse: u32) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    g.exec(["pactl","load-module","module-remap-source","master=test_input.monitor",
+        "source_name=test_alternate","source_properties=device.description=OrviaAlternate"])?
+    g.exec(["pactl","set-default-source","test_alternate"])?
+    change_settings(g.dir,r#"{"input":null}"#)?
+    g.wait_input("OrviaAlternate")?
+    g.exec(["pactl","set-default-source","test_microphone"])?
+    g.wait_input(g.device("sources","test_microphone")?.description)?
+    running(mut engine,"engine")?
+    // Suspend our private server with its socket open through the
+    // supervisor's next lookup and shutdown. Always resume before teardown.
+    signal_child(pulse,19)? // Linux SIGSTOP
+    sleep_ms(2500)
+    let result = try g.stop_engine(mut engine)
+    signal_child(pulse,18)? // Linux SIGCONT
+    result?
+}

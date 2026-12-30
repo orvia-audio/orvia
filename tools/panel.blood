@@ -1,0 +1,200 @@
+namespace tooling
+
+// Exercise the installed engine as an actual StatusNotifier host on the
+// private test bus. Registration owns a queue reference through GLib's
+// destroy notifier, including calls still pending at shutdown.
+@repr(C)
+struct WatcherTable {
+    method: std.ffi.CFn<u64>
+    padding: [u64;10] = [0;10]
+}
+
+@target(os: "linux")
+extern service Panel {
+    @c_symbol("orvia_test_register") fn register_fn() -> std.ffi.CFn<u64>
+    @c_symbol("g_variant_unref") fn drop_variant() -> std.ffi.CFn<u64>
+    @c_symbol("g_async_queue_unref") fn drop_queue() -> std.ffi.CFn<u64>
+    fn queue(destroy: std.ffi.CFn<u64>) -> u64 = "g_async_queue_new_full"
+    fn retain(queue: u64) -> u64 = "g_async_queue_ref"
+    fn release(queue: u64) = "g_async_queue_unref"
+    fn push(queue: u64, value: u64) = "g_async_queue_push"
+    fn pop(queue: u64) -> u64 = "g_async_queue_try_pop"
+    fn bus(kind: i32, cancel: u64, error: u64) -> u64 = "g_bus_get_sync"
+    fn unref(object: u64) = "g_object_unref"
+    fn own(bus: u64, name: std.ffi.CStr, flags: u32, acquired: u64, lost: u64, user: u64, free: u64) -> u32 = "g_bus_own_name_on_connection"
+    fn disown(id: u32) = "g_bus_unown_name"
+    fn iterate(context: u64, block: i32) -> i32 = "g_main_context_iteration"
+    fn schema(xml: std.ffi.CStr, error: u64) -> u64 = "g_dbus_node_info_new_for_xml"
+    fn lookup(info: u64, name: std.ffi.CStr) -> u64 = "g_dbus_node_info_lookup_interface"
+    fn free_info(info: u64) = "g_dbus_node_info_unref"
+    fn register(bus: u64, path: std.ffi.CStr, info: u64, table: WatcherTable, queue: u64,
+        destroy: std.ffi.CFn<u64>, error: u64) -> u32 = "g_dbus_connection_register_object"
+    fn unregister(bus: u64, id: u32) -> i32 = "g_dbus_connection_unregister_object"
+    fn reply(invocation: u64, value: u64) = "g_dbus_method_invocation_return_value"
+    fn call(bus: u64, name: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, method: std.ffi.CStr,
+        params: u64, reply: u64, flags: u32, timeout: i32, cancel: u64, error: u64) -> u64 = "g_dbus_connection_call_sync"
+    fn parse(kind: u64, text: std.ffi.CStr, limit: u64, end: u64, error: u64) -> u64 = "g_variant_parse"
+    fn child(data: u64, i: u64) -> u64 = "g_variant_get_child_value"
+    fn len(data: u64) -> u64 = "g_variant_n_children"
+    fn prop(data: u64, key: std.ffi.CStr, kind: u64) -> u64 = "g_variant_lookup_value"
+    fn unbox(data: u64) -> u64 = "g_variant_get_variant"
+    fn type_name(data: u64) -> std.ffi.CStr = "g_variant_get_type_string"
+    fn string(data: u64, len: u64) -> std.ffi.CStr = "g_variant_get_string"
+    fn int(data: u64) -> i32 = "g_variant_get_int32"
+    fn free(data: u64) = "g_variant_unref"
+}
+
+@target(os: "linux")
+@c_fn("orvia_test_register")
+fn accept_item(_bus: u64, _sender: u64, _path: u64, _iface: u64, _method: u64,
+    params: u64, call: u64, queue: u64) needs { Panel } {
+    Panel.push(queue,Panel.child(params,0))
+    Panel.reply(call,0)
+}
+
+fn registration(queue: u64) -> str needs { Panel, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = Deadline.after(15)
+    loop {
+        while Panel.iterate(0,0) != 0 {}
+        let item = Panel.pop(queue)
+        if item != 0 {
+            defer Panel.free(item)
+            let name = Panel.string(item,0).to_str() ?? ""
+            ensure(name != "","Empty notification registration")?
+            return name.clone()
+        }
+        deadline.again("No StatusNotifierItem registration from engine")?
+    }
+}
+
+struct TrayItem { bus: u64, name: str, menu: str = "" }
+
+fn TrayItem.call(item: TrayItem, method: std.ffi.CStr, params: std.ffi.CStr, expected: str) -> u64 needs {
+    Panel
+} fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(item.name) else { fail problem("Invalid bus name") }
+        let path = if item.menu == "" { "/StatusNotifierItem" } else { item.menu.clone() }
+        let .Ok(object) = try std.ffi.CStr.from_str(path) else { fail problem("Invalid item path") }
+        let iface = if item.menu == "" { c"org.freedesktop.DBus.Properties" } else { c"com.canonical.dbusmenu" }
+        let args = Panel.parse(0,params,0,0,0)
+        ensure(args != 0,"Invalid D-Bus test parameters")?
+        defer Panel.free(args)
+        let result = Panel.call(item.bus,name,object,iface,method,args,0,0,4000,0,0)
+        ensure(result != 0,"D-Bus request failed for $path")?
+        if (Panel.type_name(result).to_str() ?? "") != expected {
+            Panel.free(result)
+            fail problem("Expected D-Bus reply $expected from $path")
+        }
+        result
+    }
+}
+
+fn tray_property(dict: u64, key: std.ffi.CStr) -> str needs { Panel } fails { std.sys.IoError } {
+    let value = Panel.prop(dict,key,0)
+    ensure(value != 0,"Missing notification item property")?
+    defer Panel.free(value)
+    let kind = Panel.type_name(value).to_str() ?? ""
+    ensure(kind == "s" || kind == "o","Expected a text property or object path")?
+    (Panel.string(value,0).to_str() ?? "").clone()
+}
+
+fn menu_path(item: TrayItem) -> str needs { Panel } fails { std.sys.IoError } {
+    let result = item.call(c"GetAll",c"('org.kde.StatusNotifierItem',)","(a{sv})")?
+    defer Panel.free(result)
+    let properties = Panel.child(result,0)
+    defer Panel.free(properties)
+    ensure(tray_property(properties,c"IconName")? == "orvia","Wrong notification icon")?
+    ensure(tray_property(properties,c"Status")? == "Active","Tray item inactive")?
+    tray_property(properties,c"Menu")?
+}
+
+fn labels(item: TrayItem, open: str, quit: str) -> bool needs { Panel } fails { std.sys.IoError } {
+    let result = item.call(c"GetLayout",c"(0, -1, ['label'])","(u(ia{sv}av))")?
+    defer Panel.free(result)
+    let layout = Panel.child(result,1)
+    defer Panel.free(layout)
+    let entries = Panel.child(layout,2)
+    defer Panel.free(entries)
+    if Panel.len(entries) != 2 { return false }
+    let seen = 0i32
+    for i in 0..2 {
+        let boxed = Panel.child(entries,i)
+        defer Panel.free(boxed)
+        let entry = Panel.unbox(boxed)
+        defer Panel.free(entry)
+        ensure((Panel.type_name(entry).to_str() ?? "") == "(ia{sv}av)","Unexpected menu layout")?
+        let id = Panel.child(entry,0)
+        defer Panel.free(id)
+        let props = Panel.child(entry,1)
+        defer Panel.free(props)
+        let label = tray_property(props,c"label")?
+        let key = Panel.int(id)
+        if key == 1 && label == open { seen = seen | 1 }
+        if key == 2 && label == quit { seen = seen | 2 }
+    }
+    seen == 3
+}
+
+fn panel_session(bus: u64, queue: u64, dir: str, restarted: bool) needs {
+    Panel, std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    let handle = Panel.own(bus,c"org.kde.StatusNotifierWatcher",4,0,0,0,0)
+    ensure(handle != 0,"Cannot own StatusNotifierWatcher")?
+    defer Panel.disown(handle)
+    let item = TrayItem { bus: bus, name: registration(queue)? }
+    item.menu = menu_path(item)?
+    let deadline = Deadline.after(15)
+    if !restarted {
+        while !labels(item,"Open Orvia","Quit Orvia")? { deadline.again("Missing tray commands")? }
+        return
+    }
+    std.sys.Fs.write_atomic("$dir/settings.json",r#"{"language":"japanese","check_updates_automatically":false}"#)?
+    while !labels(item,"Orvia を開く","Orvia を終了")? { deadline.again("Language did not change")? }
+    Panel.free(item.call(c"Event",c"(1, 'clicked', <''>, uint32 0)","()")?)
+    wait_file("$dir/observe-window-waveform",true,"Open did not launch the mixer")?
+    Panel.free(item.call(c"Event",c"(2, 'clicked', <''>, uint32 0)","()")?)
+    wait_file("$dir/observe-window-waveform",false,"Quit did not stop the mixer")?
+}
+
+fn panel_test(dir: str) needs { Panel, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bus = Panel.bus(2,0,0)
+    ensure(bus != 0,"Expected a private session bus")?
+    defer Panel.unref(bus)
+    let schema = Panel.schema(c"<node><interface name='org.kde.StatusNotifierWatcher'><method name='RegisterStatusNotifierItem'><arg type='s' direction='in'/></method></interface></node>",0)
+    ensure(schema != 0,"Invalid watcher schema")?
+    defer Panel.free_info(schema)
+    let info = Panel.lookup(schema,c"org.kde.StatusNotifierWatcher")
+    let table = WatcherTable { method: Panel.register_fn() }
+    let queue = Panel.queue(Panel.drop_variant())
+    defer Panel.release(queue)
+    let id = Panel.register(bus,c"/StatusNotifierWatcher",info,table,Panel.retain(queue),Panel.drop_queue(),0)
+    if id == 0 { Panel.release(queue); fail problem("Cannot register watcher") }
+    defer { let _ = Panel.unregister(bus,id) }
+    panel_session(bus,queue,dir,false)?
+    panel_session(bus,queue,dir,true)?
+}
+
+fn test_tray(engine: str) needs {
+    Panel, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let home = scratch(std.sys.temp_dir())?
+    defer discard_tree(home)
+    let p = profile(std.sys.Fs.resolve(home)?)?
+    p.env.set("HOME",home)
+    p.env.set("XDG_RUNTIME_DIR",home)
+    std.sys.Fs.write_atomic("${p.dir}/settings.json",r#"{"language":"english","check_updates_automatically":false}"#)?
+    let child = p.env.start([engine.clone()])?
+    defer child.abort()
+    let outcome = try panel_test(p.dir)
+    if outcome is .Err(e) {
+        let stop = try touch("${p.dir}/stop-engine-${child.pid()}")
+        let close = try touch("${p.dir}/close-window")
+        if stop is .Err(_) || close is .Err(_) || (child.wait_within(6*SECOND) ?? .None) is .None {
+            std.sys.Stdio.eprintln("Could not shut down the tray test normally")
+        }
+        fail e
+    }
+    wait_exit(mut child,15,"engine")?
+    line("Tray registration, panel restart, localization, open and quit passed")?
+}

@@ -1,0 +1,20 @@
+Package {
+    name: "tooling"
+    entry: "tooling.main"
+    ffi: Ffi {
+        symbols: [
+            "orvia_test_register", "g_async_queue_*", "g_bus_*", "g_dbus_*", "g_variant_*", "g_object_unref", "g_main_context_iteration",
+            "OpenProcess", "GetProcessTimes", "K32GetProcessMemoryInfo", "CreateToolhelp32Snapshot", "Thread32First", "Thread32Next", "CloseHandle",
+            "SetProcessAffinityMask", "sched_setaffinity",
+            "CryptQueryObject", "CryptMsgGetParam", "CertFindCertificateInStore", "CertGetCertificateContextProperty", "CertFreeCertificateContext", "CryptMsgClose", "CertCloseStore",
+            "BeginUpdateResourceW", "UpdateResourceW", "EndUpdateResourceW"
+        ]
+        linux: Link { libs: ["gio-2.0","gobject-2.0","glib-2.0"] }
+        windows: Link { libs: ["crypt32"] }
+    }
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+}

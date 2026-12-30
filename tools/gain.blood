@@ -1,0 +1,167 @@
+namespace tooling
+
+// Retain the same two native clients for direct controls and both
+// levels. A route reopen would reset counters, so track the stream ID.
+struct GainWatch {
+    dir: str
+    stream: std.json.Value
+    previous: str = ""
+    gain: u64
+}
+
+fn GainWatch.observe(mut state: GainWatch) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    touch("${state.dir}/observe-summary")?
+    let current = document(read("${state.dir}/status.json")?)?
+    let .Str { value } = field(current,"message")? else { fail problem("Missing route status") }
+    ensure(value.starts_with("Streaming"),"Engine lost the route during the tone")?
+    ensure(field(current,"stream_started")? == state.stream,"Engine reopened the route during the gain test")?
+    let missing = unsigned(current,"missing_frames")?
+    let dropped = unsigned(current,"dropped_frames")?
+    let counts = "Gain ${state.gain}%, engine missing $missing, dropped $dropped"
+    if counts != state.previous {
+        line(counts)?
+        if missing != 0 || dropped != 0 { line("::warning::The engine reported a buffer interruption")? }
+        state.previous = move counts
+    }
+}
+
+fn probe_response(mut probe: std.sys.IoChild, mut state: GainWatch, watch: std.sys.SignalWatcher) -> str needs {
+    std.sys.Signals, std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let timeout = Deadline.after(55)
+    let buffer = std.bytes.Bytes.new()
+    while std.perf.now_ns() < timeout.at {
+        check_signal(watch)?
+        if state.gain > 0 { state.observe()? }
+        let count = try { probe.read_stdout_within(mut buffer,500000000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
+        }
+        if count == 0 { fail problem("Unexpected end of tone probe: ${probe.wait_within(5*SECOND)?}") }
+        ensure(buffer.len() < 256,"Oversized response from tone probe")?
+        if buffer.view_of()[buffer.len()-1] == 10 {
+            let .Ok(raw) = try buffer.to_str() else { fail problem("Invalid tone probe output") }
+            return std.text.trim(raw).clone()
+        }
+    }
+    fail problem("Tone measurement timed out")
+}
+
+fn wait_stream(mut child: std.sys.IoChild, dir: str, watch: std.sys.SignalWatcher) -> std.json.Value needs {
+    std.sys.Signals, std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    for _ in 0..80 {
+        check_signal(watch)?
+        touch("$dir/observe-summary")?
+        running(mut child,"packaged engine")?
+        if report(dir).message.starts_with("Streaming") {
+            let start = field(document(read("$dir/status.json")?)?,"stream_started")?
+            ensure(start is .Object { .. },"Engine did not identify its active stream")?
+            return move start
+        }
+        sleep_ms(250)
+    }
+    fail problem("Stream did not start: ${peek("$dir/engine-log.txt")}")
+}
+
+fn check_gains(mut engine: std.sys.IoChild, dir: str, mut probe: std.sys.IoChild, watch: std.sys.SignalWatcher,
+    mut failed: bool) needs { std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let started = wait_stream(mut engine,dir,watch)?
+    let state = GainWatch { dir: dir.clone(), gain: 100, stream: move started }
+    let normal = 0.0f64
+    for gain in [100u64,50u64] {
+        if gain == 50 {
+            change_settings(dir,r#"{"gain_percent":50}"#)?
+            touch("$dir/observe-summary")?
+            sleep_ms(1000)
+        }
+        running(mut engine,"packaged engine")?
+        state.gain = gain
+        touch("$dir/observe-summary")?
+        probe.write_all("$gain\n")?
+        let reply = probe_response(mut probe,mut state,watch)?
+        if reply.starts_with("failed ") {
+            failed = true
+            fail problem("Tone measurement $reply")
+        }
+        let .Ok(level) = try std.num.parse_f64(reply) else { fail problem("Invalid probe level: $reply") }
+        ensure(level.is_finite() && level > 0.0,"Invalid gain measurement: $reply")?
+        running(mut engine,"packaged engine")?
+        state.observe()?
+        if gain == 100 { normal = level }
+        else {
+            let ratio = level/normal
+            ensure(ratio > 0.45 && ratio < 0.55,"Expected half amplitude, got $ratio")?
+            line("Recorded through the virtual microphone. Gain ratio $ratio")?
+        }
+    }
+}
+
+fn packaged_gains(engine: str, home: str, mut probe: std.sys.IoChild, watch: std.sys.SignalWatcher,
+    mut failed: bool) needs {
+    std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let p = profile(home)?
+    p.env.set("ORVIA_AUDIO_TRACE","1")
+    let settings = r#"{"input":"coreaudio:BlackHole16ch_UID","output":"coreaudio:BlackHole2ch_UID","gain_percent":100,"suppress_noise":false,"check_updates_automatically":false}"#
+    std.sys.Fs.write_atomic("${p.dir}/settings.json",settings)?
+    touch("${p.dir}/observe-summary")?
+    let child = p.env.start([engine.clone()])?
+    defer child.abort()
+    let outcome = try check_gains(mut child,p.dir,mut probe,watch,mut failed)
+    touch("${p.dir}/stop-engine-${child.pid()}")?
+    wait_exit(mut child,10,"packaged engine")?
+    outcome?
+}
+
+fn peer_control(tone: str, mut probe: std.sys.IoChild, mut state: GainWatch, watch: std.sys.SignalWatcher) -> str needs {
+    std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Process
+} fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let peer = std.sys.spawn_io(command([tone.clone(),"--peer"]),options)?
+    defer peer.abort()
+    let started = probe_response(mut peer,mut state,watch)?
+    ensure(started == "peer ready","Unexpected control peer response: $started")?
+    probe.write_all(b"1\n")?
+    let result = try probe_response(mut probe,mut state,watch)
+    // Reap the extra client before launching the real engine. A broken
+    // peer, including a shutdown failure, cannot result in a host handoff.
+    peer.write_all(b"0\n")?
+    wait_exit(mut peer,5,"control peer")?
+    result?
+}
+
+fn probe_session(engine: str, home: str, tone: str, watch: std.sys.SignalWatcher) -> bool needs {
+    std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let probe = std.sys.spawn_io(command([tone.clone(),"--session"]),options)?
+    defer probe.abort()
+    let state = GainWatch { dir: "", gain: 0, stream: .Null }
+    let ready = probe_response(mut probe,mut state,watch)?
+    if ready == "start peer" {
+        ready = peer_control(tone,mut probe,mut state,watch)?
+    } else {
+        ensure(ready == "unstable control","Unexpected direct control response: $ready")?
+    }
+    if ready == "unstable control" {
+        ensure(probe.wait_within(5*SECOND)? is .Some(.Code { code: 7 }),"Unexpected direct control failure")?
+        return false
+    }
+    ensure(ready == "ready","Unexpected probe response: $ready")?
+    let failed = false
+    let result = try packaged_gains(engine,home,mut probe,watch,mut failed)
+    if failed {
+        // The native probe holds both clients open to run a direct
+        // post-failure control after shutdown. Preserve the first failure.
+        if (try probe.write_all(b"0\n")) is .Err(_) || (probe.wait_within(20*SECOND) ?? .None) is .None {
+            std.sys.Stdio.eprintln("The diagnostic control could not finish")
+        }
+    }
+    result?
+    probe.write_all(b"0\n")?
+    wait_exit(mut probe,5,"tone generator")?
+    true
+}

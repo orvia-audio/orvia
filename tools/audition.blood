@@ -1,0 +1,226 @@
+namespace tooling
+
+// A synthetic utterance goes to the selected endpoint only. The separate
+// marker is loud enough to distinguish the cable from an internal mix tap.
+struct Audition {
+    source: u64, phones: u64, physical: u64, speech_rate: u64, take: str, trial: str
+}
+
+fn speech_fixture(g: Graph) -> u64 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${g.work}/utterance.wav"
+    g.exec(["espeak-ng","-v","en-us","-s","148","-w",path.clone(),"One, two."])?
+    let wav = std.sys.Fs.read(path)?
+    ensure(wav.len() >= 44 && wav[0..4] == b"RIFF" && wav[8..12] == b"WAVE","Invalid speech WAV")?
+    let at = 12u64
+    let rate = 0u64
+    while at+8 <= wav.len() {
+        let size = std.bytes.load_u32_le(wav,at+4).to_u64()
+        let end = at+8+size
+        ensure(end <= wav.len(),"Truncated speech WAV")?
+        if wav[at..at+4] == b"fmt " {
+            ensure(size >= 16 && std.bytes.load_u16_le(wav,at+8) == 1 && std.bytes.load_u16_le(wav,at+10) == 1 &&
+                std.bytes.load_u16_le(wav,at+22) == 16,"Expected 16-bit mono speech")?
+            rate = std.bytes.load_u32_le(wav,at+12).to_u64()
+        } else if wav[at..at+4] == b"data" {
+            ensure(rate > 0 && size > 0 && size%2 == 0,"Invalid speech sample block")?
+            let samples = wav[at+8..end]
+            let pcm = Vec.with_capacity<u8>(size)
+            for i in 0..size/2 {
+                let x = sample16(samples,i) >> 5
+                pcm.push_u16_le((x & 65535).to_u16())
+            }
+            std.sys.Fs.write_atomic("${g.work}/quiet.raw",pcm)?
+            return rate
+        }
+        at = end+size%2
+    }
+    fail problem("No data in speech WAV")
+}
+
+fn audition(g: Graph) -> Audition needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("${g.work}/marker.raw",pcm16(750,1300.0,48000,1))?
+    Audition {
+        source: g.device("sources","orvia_microphone")?.index,
+        physical: g.device("sources","test_microphone")?.index,
+        phones: g.device("sinks","test_headphones")?.index,
+        speech_rate: speech_fixture(g)?,
+        take: "${g.dir}/mic-test/recording.wav",
+        trial: "${g.dir}/suppression-audition.json"
+    }
+}
+
+fn Graph.speak(g: Graph, a: Audition, sink: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    g.play_mono(sink,"${g.work}/quiet.raw",a.speech_rate)?
+}
+
+fn Graph.marker(g: Graph) needs { std.sys.Process } fails { std.sys.IoError } {
+    g.play_mono("orvia_output","${g.work}/marker.raw",48000)?
+}
+
+fn mic_buttons(g: Graph, a: Audition) -> Vec<u8> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let panel = g.env.start(["orvia","--mic-test"])?
+    defer stop_child(move panel)
+    let window = g.window(mut panel,"Orvia .*Mic test")?
+    g.focus(window)?
+    wait_file("${g.dir}/observe-test-summary",true,"Mic test did not connect to engine")?
+    g.observe("summary",10)?
+    sleep_ms(500) // Wait for a UI poll after the first report.
+    g.exec(["xdotool","key","--delay","250","shift+Tab","Return"])?
+    g.wait_client(.Source(a.source),true,10,"The primary button did not start recording")?
+    sleep_ms(1000)
+    g.exec(["xdotool","key","Return"])?
+    wait_file(a.take,true,"Stopping the recording did not save a take")?
+    let first = std.sys.Fs.read(a.take)?
+    ensure(first.len() > 44,"Missing take data")?
+    g.exec(["xdotool","key","Return"])?
+    g.wait_client(.Sink(a.phones),true,10,"Next activation did not play the take")?
+    g.wait_client(.Sink(a.phones),false,10,"Playback did not finish")?
+    ensure(std.sys.Fs.read(a.take)? == first && g.clients(.Source(a.source))? == 0,"Playback changed the recording")?
+
+    // Retake returns focus to the primary button. The prior take must
+    // remain intact until the new recording is complete.
+    g.exec(["xdotool","key","--delay","250","Tab","Return"])?
+    g.wait_client(.Source(a.source),true,10,"Retake did not start recording")?
+    sleep_ms(11000)
+    ensure(g.clients(.Source(a.source))? > 0 && std.sys.Fs.read(a.take)? == first,"Silence ended a take before speech")?
+    let drafts = Vec.new<str>()
+    for file in std.sys.Fs.list("${g.dir}/mic-test")? {
+        if file.name != "recording.wav" { drafts.push("${g.dir}/mic-test/${file.name}") }
+    }
+    ensure(drafts.len() == 1,"Expected one recording draft")?
+    let bytes_per_second = std.bytes.load_u32_le(first,28).to_u64()
+    ensure(bytes_per_second > 0 && std.sys.Fs.stat(drafts[0])?.len >= 8*bytes_per_second,"Waiting audio was not written incrementally")?
+    g.speak(a,"orvia_output")?
+    let deadline = Deadline.after(15)
+    while std.sys.Fs.stat(a.take)?.len <= first.len() { deadline.again("Speech did not finish after silence")? }
+    let second = std.sys.Fs.read(a.take)?
+    ensure(second.len() >= 11*bytes_per_second && !exists(drafts[0]),"Retake was not committed")?
+    g.exec(["xdotool","key","Return"])?
+    g.wait_client(.Sink(a.phones),true,10,"Did not play the automatically stopped retake")?
+    ensure(std.sys.Fs.read(a.take)? == second && g.clients(.Source(a.source))? == 0,"Retake changed during playback")?
+    terminate(mut panel)?
+    line("Recording, playback, retake, incremental capture and automatic stop passed")?
+    move second
+}
+
+@derive(Copy)
+enum ListeningTest { Monitor, Marker, Preview }
+
+fn headphones_rms(g: Graph, a: Audition, mode: ListeningTest) -> f64 needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs
+} fails { std.sys.IoError } {
+    let file = "${g.work}/headphones.raw"
+    let receiver = g.record("test_headphones.monitor",file,false)?
+    defer receiver.abort()
+    sleep_ms(300)
+    match mode {
+        .Monitor => sleep_ms(500)
+        .Marker => g.marker()?
+        .Preview => {
+            g.speak(a,"test_input")?
+            g.wait_client(.Sink(a.phones),true,45,"Microphone take did not play automatically")?
+            g.wait_client(.Sink(a.phones),false,45,"Preview did not finish")?
+        }
+    }
+    sleep_ms(400)
+    running(mut receiver,"headphone capture")?
+    terminate(mut receiver)?
+    loudest(std.sys.Fs.read(file)?,false)?
+}
+
+fn wait_physical(g: Graph, a: Audition, extra: bool, seconds: u64) needs {
+    std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    let deadline = Deadline.after(seconds)
+    loop {
+        let count = g.clients(.Source(a.physical))?
+        if (extra && count >= 2) || (!extra && count == 1) { return }
+        deadline.again("Unexpected number of physical captures during auto adjust: $count")?
+    }
+}
+
+fn check_suppression(g: Graph, a: Audition, second: [u8]) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let dir = g.dir
+    change_settings(dir,r#"{"monitor_enabled":true}"#)?
+    g.wait_client(.Sink(a.phones),true,10,"Receiver monitor did not open headphones")?
+    let unity = headphones_rms(g,a,.Marker)?
+    ensure(unity > 150.0,"Low reference level on headphones: $unity")?
+    change_settings(dir,r#"{"monitor_enabled":false,"suppress_noise":true,"noise_method":"deepfilternet3","deep_filter_limit_db":12,"mixing":"average","check_updates_automatically":false}"#)?
+    g.wait_client(.Sink(a.phones),false,10,"Headphone monitor did not stop")?
+    let mixer = g.env.start(["orvia"])?
+    defer stop_child(move mixer)
+    let window = g.window(mut mixer,"^Orvia$")?
+    g.focus(window)?
+    sleep_ms(1000)
+    // Sidebar controls, chart tabs and suppression choices precede Auto adjust.
+    let keys = Vec.new<str>()
+    for arg in ["xdotool","key","--delay","100"] { keys.push(arg.clone()) }
+    for _ in 0..11 { keys.push("Tab") }
+    keys.push("Return")
+    g.exec(keys)?
+    wait_physical(g,a,true,10)?
+    wait_physical(g,a,false,10)?
+    for _ in 0..2 {
+        wait_physical(g,a,true,10)?
+        sleep_ms(900)
+        g.speak(a,"test_input")?
+        wait_physical(g,a,false,15)?
+    }
+    g.wait_client(.Source(a.source),true,45,"Suggested mix did not use the receiver")?
+    ensure(exists(a.trial),"Missing audition settings")?
+    expect_setting(dir,"deep_filter_limit_db","12")?
+    g.marker()?
+    let preview = headphones_rms(g,a,.Preview)?
+    ensure(preview/unity > 0.8 && preview/unity < 1.25,"Cable marker RMS $preview expected near $unity")?
+    ensure(!exists(a.trial) && std.sys.Fs.read(a.take)? == second,"Audition changed the saved take")?
+    expect_setting(dir,"deep_filter_limit_db","12")?
+    g.finish_window(mut mixer)?
+    line("Suppression preview passed, cable marker RMS ${two_digits(preview)} vs ${two_digits(unity)}")?
+}
+
+fn check_tone_setup(g: Graph, a: Audition, second: [u8]) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    // Only the cable carries the 30 Hz rumble. Speech comes from the input.
+    change_settings(g.dir,r#"{"suppress_noise":false,"low_cut_hz":110,"gain_percent":75,"compressor_ratio":3}"#)?
+    let path = "${g.dir}/settings.json"
+    let original = document(read(path)?)?
+    let mixer = g.env.start(["orvia"])?
+    defer stop_child(move mixer)
+    let window = g.window(mut mixer,"^Orvia$")?
+    g.exec(["xdotool","windowsize",window.clone(),"830","610","windowfocus","--sync",window.clone()])?
+    sleep_ms(1000)
+    g.click(window,746,432)? // Auto setup
+    sleep_ms(300)
+    g.click(window,262,141)? // Record
+    g.wait_client(.Source(a.source),true,10,"Tone setup did not capture the virtual microphone")?
+    let neutral = document(r#"{"gain_percent":100,"low_cut_hz":0,"compressor_ratio":1}"#)?
+    ensure(same_except(field(document(read(a.trial)?)?,"tone")?,neutral,[]),"Expected neutral tone settings")?
+    let file = "${g.work}/rumble.raw"
+    std.sys.Fs.write_atomic(file,pcm16(30,1600.0,48000,1))?
+    g.play_mono("orvia_output",file,48000)?
+    g.click(window,274,178)? // Continue to reading
+    sleep_ms(1200)
+    g.speak(a,"test_input")?
+    g.wait_client(.Sink(a.phones),true,30,"Tone setup did not play its recommendation")?
+    ensure(!exists(a.trial) && g.clients(.Source(a.source))? == 0,"Tone setup is still recording")?
+    ensure(same_except(original,document(read(path)?)?,[]),"Tone settings changed before confirmation")?
+    g.wait_client(.Sink(a.phones),false,30,"Tone preview did not finish")?
+    g.click(window,251,292)? // Current
+    g.wait_client(.Sink(a.phones),true,10,"Could not play the original tone settings")?
+    g.click(window,263,344)? // Apply
+    let deadline = Deadline.after(10)
+    while same_except(original,document(read(path)?)?,[]) { deadline.again("Could not apply tone settings")? }
+    let saved = document(read(path)?)?
+    let cutoff = unsigned(saved,"low_cut_hz")?
+    ensure(cutoff > 0 && cutoff < 110 && unsigned(saved,"gain_percent")? > 75 &&
+        unsigned(saved,"compressor_ratio")? == 1,"Unexpected tone settings: ${std.json.encode(saved)}")?
+    ensure(matches_fields(saved,original,["low_cut_hz","gain_percent","compressor_ratio"]),"Unrelated settings changed")?
+    ensure(std.sys.Fs.read(a.take)? == second,"Tone setup changed the take")?
+    g.finish_window(mut mixer)?
+    line("Tone setup, preview and apply passed")?
+}

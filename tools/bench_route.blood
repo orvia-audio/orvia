@@ -1,0 +1,228 @@
+namespace tooling
+
+@derive(Copy, std.Json)
+struct Usage { cpu_percent: f64, rss_kib: u64, pss_kib: u64 }
+
+fn ticks(pid: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A process name in /proc can contain whitespace and parentheses.
+    let stat = read("/proc/$pid/stat")?
+    let .Ok(parts) = try std.text.rsplit_once(stat,")") else { fail problem("Invalid process stat for $pid") }
+    let values = std.text.split_whitespace(parts.after)
+    ensure(values.len() >= 13,"Missing process times for $pid")?
+    number(values[11])?+number(values[12])?
+}
+
+fn memory_kib(text: str, key: str) -> u64 fails { std.sys.IoError } {
+    for row in std.text.split(text,"\n") {
+        if !row.starts_with("$key:") { continue }
+        let fields = std.text.split_whitespace(row)
+        if fields.len() >= 3 && fields[2] == "kB" { return number(fields[1])? }
+    }
+    fail problem("No $key in process memory report")
+}
+
+fn usage(pid: u32, frequency: u64, start: u64, initial: u64) -> Usage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let consumed = ticks(pid)?
+    let memory = read("/proc/$pid/smaps_rollup")?
+    let elapsed = (std.perf.now_ns()-start).to_f64()/1e9
+    ensure(consumed >= initial && elapsed > 0.0 && frequency > 0,"Invalid CPU measurement")?
+    Usage { cpu_percent: 100.0*(consumed-initial).to_f64()/frequency.to_f64()/elapsed,
+        rss_kib: memory_kib(memory,"Rss")?, pss_kib: memory_kib(memory,"Pss")? }
+}
+
+fn pulses() -> Vec<u8> {
+    let block = Vec.with_capacity<u8>(48000*8)
+    for i in 0..48000 {
+        let value = if i >= 12000 && i < 24000 { (0.25*radians(440,i,48000).sin()).to_f32() } else { 0.0 }
+        block.push_u32_le(value.to_bits())
+        block.push_u32_le(value.to_bits())
+    }
+    let data = Vec.with_capacity<u8>(14*block.len())
+    for _ in 0..14 { data.push_bytes(block) }
+    move data
+}
+
+fn delay_samples(data: [u8], bypass: bool) -> Vec<f64> fails { std.sys.IoError } {
+    ensure(data.len() >= 14*48000*8 && data.len()%8 == 0,"Missing stereo frames")?
+    let events = [Vec.new<u64>(),Vec.new<u64>()]
+    let last = [0u64,0u64]
+    let signal = false
+    for i in 0..data.len()/8 {
+        for channel in 0..2 {
+            let sample = sample32(data,i*2+channel).abs()
+            if !sample.is_finite() { fail problem("Invalid sample in virtual microphone recording") }
+            if channel == 1 && sample >= 0.001 { signal = true }
+            if bypass && sample > 0.1 {
+                if events[channel].len() == 0 || i-last[channel] > 24000 { events[channel].push(i) }
+                last[channel] = i
+            }
+        }
+    }
+    ensure(signal,"Missing signal from virtual microphone")?
+    let results = Vec.new<f64>()
+    if bypass {
+        ensure(events[0].len() == 14 && events[1].len() == 14,
+            "Expected 14 pulses per channel, got ${events[0].len()} and ${events[1].len()}")?
+        for i in 0..14 { results.push((events[1][i].to_f64()-events[0][i].to_f64())/48.0) }
+    }
+    move results
+}
+
+@derive(std.Json)
+struct RouteMeasurement {
+    build: str
+    mode: str
+    round: u64
+    engine: Usage
+    @std.Json(omit_empty: true) mixer: Option<Usage> = .None
+    missing_frames: u64
+    dropped_frames: u64
+    @std.Json(omit_empty: true) delay_ms: Vec<f64>
+}
+
+// Record both sources on one clock. The left channel is the signal
+// presented to the engine and the right channel is the receiver.
+fn measure_route(g: Graph, label: str, mode: str, round: u64, frequency: u64, mut engine: std.sys.IoChild, mixer: u32)
+    -> RouteMeasurement needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = "${g.work}/stereo.raw"
+    let tap = g.env.command(["pw-cat","-r","--target","0","--rate","48000","--format","f32","--channels","2",
+        "--channel-map","stereo","-P",r#"{ node.name = "route-tap" }"#,"-"])
+    tap.stdout = .File { path: file.clone() }
+    tap.stderr = .Inherit
+    let recorder = spawn(tap)?
+    defer stop_child(move recorder)
+    g.wait_for(["pw-link","-i"],"route-tap:input_FR","Missing capture ports")?
+    g.exec(["pw-link","test_microphone:capture_FL","route-tap:input_FL"])?
+    g.exec(["pw-link","orvia_microphone:capture_FL","route-tap:input_FR"])?
+    sleep_ms(600)
+    let file_in = if mode == "off" { "pulses" } else { "voice" }
+    let player = g.play("test_input","${g.work}/$file_in",48000,true)?
+    defer player.abort()
+    sleep_ms(2000)
+    let start = std.perf.now_ns()
+    let initial = ticks(engine.pid())?
+    let ui_initial = if mixer != 0 { ticks(mixer)? } else { 0 }
+    sleep_ms(10000)
+    if mixer != 0 {
+        ensure(exists("${g.dir}/observe-window-waveform") && g.info()?.signal.peaks.len() > 0,"Mixer lost waveform data")?
+    }
+    running(mut engine,"engine")?
+    running(mut player,"audio player")?
+    let engine_use = usage(engine.pid(),frequency,start,initial)?
+    let ui_use: Option<Usage> = if mixer != 0 { .Some(usage(mixer,frequency,start,ui_initial)?) } else { .None }
+    wait_exit(mut player,10,"audio generator")?
+    sleep_ms(400)
+    running(mut recorder,"recorder")?
+    terminate(mut recorder)?
+    if mixer == 0 {
+        // Only ask for counters after measuring the hidden engine.
+        touch("${g.dir}/observe-summary")?
+        g.stream(mut engine)?
+    }
+    let info = g.info()?
+    RouteMeasurement { build: label.clone(), mode: mode.clone(), round: round, engine: engine_use, mixer: ui_use,
+        missing_frames: info.missing_frames, dropped_frames: info.dropped_frames,
+        delay_ms: delay_samples(std.sys.Fs.read(file)?,mode == "off")? }
+}
+
+fn route_trial(g: Graph, exe: str, label: str, mode: str, round: u64, frequency: u64, show: bool)
+    -> RouteMeasurement needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = g.dir
+    remove("$dir/status.json")?
+    let suppress = mode != "off"
+    let method = if suppress { mode.clone() } else { "deepfilternet3" }
+    let settings = "{\"input\":\"pulseaudio:test_microphone\",\"output\":\"pulseaudio:orvia_output\",\"suppress_noise\":$suppress,\"noise_method\":\"$method\",\"check_updates_automatically\":false,\"gain_percent\":100}"
+    std.sys.Fs.write_atomic("$dir/settings.json",settings)?
+    touch("$dir/observe-summary")?
+    let engine = g.env.start([exe.clone()])?
+    defer stop_child(move engine)
+    g.stream(mut engine)?
+    remove("$dir/observe-summary")?
+    let result = if show {
+        let .Ok(path) = try std.text.rsplit_once(exe,"/") else { fail problem("Expected a full engine path") }
+        let mixer = g.env.start(["${path.before}/orvia"])?
+        defer stop_child(move mixer)
+        wait_file("$dir/observe-window-waveform",true,"No waveform observer")?
+        let window = g.window(mut mixer,"^Orvia$")?
+        g.exec(["xdotool","windowsize","--sync",window.clone(),"830","610"])?
+        g.exec(["xdotool","windowactivate","--sync",window.clone()])?
+        let row = measure_route(g,label,mode,round,frequency,mut engine,mixer.pid())?
+        g.finish_window(mut mixer)?
+        move row
+    } else {
+        wait_file("$dir/status.json",false,"Engine still reporting while hidden")?
+        measure_route(g,label,mode,round,frequency,mut engine,0)?
+    }
+    g.stop_engine(mut engine)?
+    move result
+}
+
+fn route_rounds(g: Graph, args: Args, methods: [str], rounds: u64) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let builds = [std.sys.Fs.resolve(args.positional[0])?,std.sys.Fs.resolve(args.positional[1])?]
+    let hz = number(std.text.trim(g.run(["getconf","CLK_TCK"])?))?
+    let results = Vec.new<RouteMeasurement>()
+    for mode in methods {
+        for i in 0..rounds {
+            for j in 0..2 {
+                let index = if i%2 == 0 { j } else { 1-j }
+                let label = if index == 0 { "reference" } else { "candidate" }
+                let row = route_trial(g,builds[index],label,mode,i+1,hz,args.has("--mixer"))?
+                line(std.json.encode(row))?
+                results.push(move row)
+                if args.has("--output") {
+                    std.sys.Fs.write_atomic(args.get("--output",""),"${std.json.encode(results)}\n")?
+                }
+            }
+        }
+    }
+}
+
+fn bench_route(rest: [str]) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env
+} fails { std.sys.IoError } {
+    let known = ["off","deepfilternet3","rnnoise","webrtc"]
+    let options = Vec.new<str>()
+    let methods = Vec.new<str>()
+    let i = 0u64
+    while i < rest.len() {
+        let arg = rest[i]
+        i = i+1
+        if arg == "--modes" {
+            ensure(methods.len() == 0,"Repeated --modes")?
+            while i < rest.len() && !rest[i].starts_with("--") {
+                ensure(one_of(rest[i],known),"Unexpected mode ${rest[i]}")?
+                methods.push(rest[i].clone())
+                i = i+1
+            }
+            ensure(methods.len() > 0,"Expected at least one mode after --modes")?
+        } else { options.push(arg.clone()) }
+    }
+    if methods.len() == 0 { for name in known { methods.push(name.clone()) } }
+    let args = Args.parse(options,["--mixer"],["--rounds","--output"])?
+    args.count(2,"bench-route REFERENCE CANDIDATE [--mixer] [--rounds N] [--modes MODE ...] [--output JSON]")?
+    let rounds = number(args.get("--rounds","4"))?
+    ensure(rounds >= 1,"Expected a positive number of rounds")?
+    let work = scratch(std.sys.temp_dir())?
+    defer discard_tree(work)
+    std.sys.Fs.write_atomic("$work/voice",decode_sample(work,"keyboard-original")?)?
+    std.sys.Fs.write_atomic("$work/pulses",pulses())?
+    let g = graph(work)?
+    let servers = g.start(48000)?
+    defer servers.stop()
+    let _ = g.microphone(false)?
+    if args.has("--mixer") {
+        let wm = g.env.start(["openbox","--sm-disable"])?
+        defer stop_child(move wm)
+        g.wait_for(["xprop","-root","_NET_SUPPORTING_WM_CHECK"],"window id #","No window manager")?
+        route_rounds(g,args,methods,rounds)?
+    } else { route_rounds(g,args,methods,rounds)? }
+}
+
+test "paired pulse offsets and process memory" {
+    let offsets = delay_samples(pulses(),true)?
+    assert(offsets.len() == 14)
+    for offset in offsets { assert(offset == 0.0) }
+    assert(memory_kib("Pss_Anon: 42 kB\nPss:     15 kB\n","Pss")? == 15)
+}

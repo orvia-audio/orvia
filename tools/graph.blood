@@ -1,0 +1,297 @@
+namespace tooling
+
+// One private graph per test. Audio commands only see the sockets inside
+// this directory. Never start or reconfigure the user's sound server.
+struct Graph { work: str, dir: str, env: Environment }
+
+fn graph(home: str) -> Graph needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let work = std.sys.Fs.resolve(home)?
+    let env = Environment {}
+    for (key,value) in std.sys.Env.vars() {
+        if !one_of(key,["PIPEWIRE_CORE","PIPEWIRE_CONFIG_NAME","PIPEWIRE_CONFIG_DIR","PULSE_SINK","PULSE_SOURCE"]) {
+            env.vars.push("$key=$value")
+        }
+    }
+    for key in ["HOME","XDG_RUNTIME_DIR","XDG_DATA_HOME","PIPEWIRE_RUNTIME_DIR"] { env.set(key,work) }
+    env.set("XDG_CONFIG_HOME","$work/.config")
+    env.set("PIPEWIRE_REMOTE","pipewire-0")
+    env.set("PULSE_SERVER","unix:$work/pulse/native")
+    let dir = "$work/orvia"
+    std.sys.Fs.make_dir_all(dir)?
+    Graph { work, dir, env }
+}
+
+struct Servers {
+    pipewire: std.sys.IoChild
+    manager: std.sys.IoChild
+    pulse: std.sys.IoChild
+}
+
+fn stop_child(move process: std.sys.IoChild) needs { std.sys.Process, std.sys.Stdio } {
+    defer process.abort()
+    try { terminate(mut process)? } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("Forced shutdown for test process $path")
+    }
+}
+
+fn Servers.stop(move servers: Servers) needs { std.sys.Process, std.sys.Stdio } {
+    let Servers { pipewire, manager, pulse } = move servers
+    stop_child(move pulse)
+    stop_child(move manager)
+    stop_child(move pipewire)
+}
+
+fn Graph.run(g: Graph, argv: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    g.env.output(argv,15)?
+}
+
+fn Graph.exec(g: Graph, argv: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = g.run(argv)?
+}
+
+fn Graph.wait_for(g: Graph, argv: [str], pattern: str, message: str) needs {
+    std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    let deadline = Deadline.after(15)
+    while !g.run(argv)?.contains(pattern) { deadline.again(message)? }
+}
+
+fn Graph.server(g: Graph, name: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = g.env.command([name.clone()])
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    spawn(cmd)?
+}
+
+fn Graph.start(g: Graph, rate: u64) -> Servers needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let work = g.work
+    if rate == 44100 {
+        let config = "$work/.config/pipewire/pipewire.conf.d"
+        std.sys.Fs.make_dir_all(config)?
+        std.sys.Fs.write_atomic("$config/rate.conf",
+            "context.properties = { default.clock.rate = 44100 default.clock.allowed-rates = [ 44100 ] }\n")?
+    }
+    let pw = g.server("pipewire")?
+    errdefer stop_child(move pw)
+    wait_file("$work/pipewire-0",true,"PipeWire did not start")?
+    let wm = g.server("wireplumber")?
+    errdefer stop_child(move wm)
+    let pulse = g.server("pipewire-pulse")?
+    errdefer stop_child(move pulse)
+    wait_file("$work/pulse/native",true,"No Pulse socket")?
+    g.wait_for(["pactl","list","short","sources"],"orvia_microphone","The packaged source was not loaded")?
+    g.exec(["pactl","load-module","module-null-sink","sink_name=test_input","rate=$rate","channels=2"])?
+    Servers { pipewire: move pw, manager: move wm, pulse: move pulse }
+}
+
+fn Graph.microphone(g: Graph, mono: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = if mono { ["channels=1","channel_map=mono"] } else { ["channels=2","channel_map=front-left,front-right"] }
+    let result = g.run(["pactl","load-module","module-remap-source","master=test_input.monitor",
+        "source_name=test_microphone",args[0].clone(),args[1].clone()])?
+    std.text.trim(result).clone()
+}
+
+fn Graph.headphones(g: Graph) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let result = g.run(["pactl","load-module","module-null-sink","sink_name=test_headphones","rate=48000","channels=2"])?
+    std.text.trim(result).clone()
+}
+
+@derive(std.Json)
+struct PulseDevice {
+    index: u64
+    name: str = ""
+    description: str = ""
+    source: Option<u64> = .None
+    sink: Option<u64> = .None
+}
+
+fn Graph.devices(g: Graph, kind: str) -> Vec<PulseDevice> needs { std.sys.Process } fails { std.sys.IoError } {
+    let text = g.run(["pactl","--format=json","list",kind.clone()])?
+    let .Ok(items) = try std.json.decode<Vec<PulseDevice>>(text) else { fail problem("Invalid Pulse $kind") }
+    move items
+}
+
+fn Graph.device(g: Graph, kind: str, name: str) -> PulseDevice needs { std.sys.Process } fails { std.sys.IoError } {
+    for item in g.devices(kind)? { if item.name == name { return item.clone() } }
+    fail problem("Missing $name in $kind")
+}
+
+@derive(Copy)
+enum Endpoint { Source(u64), Sink(u64) }
+
+fn Graph.clients(g: Graph, endpoint: Endpoint) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let count = 0u64
+    let kind = if endpoint is .Source(_) { "source-outputs" } else { "sink-inputs" }
+    for entry in g.devices(kind)? {
+        let connected = match endpoint {
+            .Source(id) => entry.source == .Some(id)
+            .Sink(id) => entry.sink == .Some(id)
+        }
+        if connected { count = count+1 }
+    }
+    count
+}
+
+fn Graph.wait_client(g: Graph, endpoint: Endpoint, active: bool, seconds: u64, message: str) needs {
+    std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError } {
+    let deadline = Deadline.after(seconds)
+    while (g.clients(endpoint)? > 0) != active { deadline.again(message)? }
+}
+
+fn Graph.record(g: Graph, sink: str, file: str, stereo: bool) -> std.sys.IoChild needs {
+    std.sys.Process
+} fails { std.sys.IoError } {
+    let format = if stereo { "--format=float32le" } else { "--format=s16le" }
+    let channels = if stereo { "--channels=2" } else { "--channels=1" }
+    let cmd = g.env.command(["parec","-d",sink.clone(),"--latency-msec=20","--raw",format,channels,"--rate=48000"])
+    cmd.stdout = .File { path: file.clone() }
+    cmd.stderr = .Inherit
+    spawn(cmd)?
+}
+
+fn Graph.play(g: Graph, sink: str, file: str, rate: u64, stereo: bool) -> std.sys.IoChild needs {
+    std.sys.Process
+} fails { std.sys.IoError } {
+    let format = if stereo { "--format=float32le" } else { "--format=s16le" }
+    let channels = if stereo { "--channels=2" } else { "--channels=1" }
+    g.env.start(["pacat","-d",sink.clone(),"--latency-msec=20","--raw",format,channels,"--rate=$rate",file.clone()])?
+}
+
+fn Graph.play_mono(g: Graph, sink: str, file: str, rate: u64) needs {
+    std.sys.Process
+} fails { std.sys.IoError } {
+    let child = g.play(sink,file,rate,false)?
+    defer child.abort()
+    wait_exit(mut child,18,"pacat")?
+}
+
+fn radians(hz: u64, i: u64, rate: u64) -> f64 {
+    6.283185307179586*hz.to_f64()*i.to_f64()/rate.to_f64()
+}
+
+fn pcm16(hz: u64, peak: f64, rate: u64, seconds: u64) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(rate*seconds*2)
+    for i in 0..rate*seconds {
+        let sample = (peak*radians(hz,i,rate).sin()).to_i32()
+        data.push_u16_le((sample & 65535).to_u16())
+    }
+    move data
+}
+
+fn sample16(data: [u8], index: u64) -> i32 {
+    let x = std.bytes.load_u16_le(data,2*index).to_i32()
+    if x < 32768 { x } else { x-65536 }
+}
+
+// A 100 ms window contains exactly 44 cycles of the test tone.
+fn loudest(data: [u8], coherent: bool) -> f64 fails { std.sys.IoError } {
+    ensure(data.len()%2 == 0,"Truncated mono audio")?
+    let peak = 0.0f64
+    for n in 0..data.len()/9600 {
+        let x = 0.0f64
+        let y = 0.0f64
+        for i in 0..4800 {
+            let sample = sample16(data,n*4800+i).to_f64()
+            if coherent {
+                let angle = radians(440,i,48000)
+                x = x+sample*angle.cos()
+                y = y+sample*angle.sin()
+            } else { x = x+sample*sample }
+        }
+        let level = if coherent { 2.0*(x*x+y*y).sqrt()/4800.0 } else { (x/4800.0).sqrt() }
+        peak = peak.max(level)
+    }
+    peak
+}
+
+@derive(std.Json)
+struct Bands {
+    bands: Vec<u8>
+    peak_hz: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct Waveform { peaks: Vec<Vec<u8>> }
+
+@derive(std.Json)
+struct RouteInfo {
+    message: str
+    signal: Waveform
+    spectrum: Option<Bands> = .None
+    missing_frames: u64
+    dropped_frames: u64
+    monitoring: bool
+    monitor_error: Option<str> = .None
+}
+
+fn Graph.info(g: Graph) -> RouteInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = read("${g.dir}/status.json")?
+    let .Ok(info) = try std.json.decode<RouteInfo>(content) else { fail problem("Invalid route report") }
+    move info
+}
+
+fn Graph.stream(g: Graph, mut child: std.sys.IoChild) needs {
+    std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    let deadline = Deadline.after(15)
+    loop {
+        running(mut child,"engine")?
+        let state = report(g.dir)
+        if state.message.contains("Streaming") { return }
+        deadline.again("Expected streaming, got ${state.message}")?
+    }
+}
+
+fn Graph.stop_engine(g: Graph, mut child: std.sys.IoChild) needs {
+    std.sys.Fs
+} fails { std.sys.IoError } {
+    touch("${g.dir}/stop-engine-${child.pid()}")?
+    wait_exit(mut child,15,"engine")?
+}
+
+fn Graph.observe(g: Graph, kind: str, seconds: u64) needs {
+    std.sys.Fs, std.sys.Clock
+} fails { std.sys.IoError } {
+    let deadline = Deadline.after(seconds)
+    loop {
+        if exists("${g.dir}/status.json") {
+            let info = g.info()?
+            let peaks = info.signal.peaks.len() > 0
+            let ok = match kind {
+                "summary" => info.message.contains("Streaming") && !peaks && info.spectrum is .None
+                "waveform" => peaks
+                "spectrum" => info.spectrum is .Some(_)
+                "tone" => {
+                    if info.spectrum is .Some(s) {
+                        let hz = s.peak_hz ?? 0
+                        !peaks && hz >= 439 && hz <= 441
+                    } else { false }
+                }
+                "quiet" => {
+                    if info.spectrum is .Some(s) {
+                        let quiet = s.bands.len() == 72
+                        for level in s.bands { if level != 0 { quiet = false } }
+                        quiet
+                    } else { false }
+                }
+                _ => fail problem("Invalid observer $kind")
+            }
+            if ok { return }
+        }
+        deadline.again("Expected $kind report from engine")?
+    }
+}
+
+test "coherent 440 Hz detector, signed PCM and RMS" {
+    let data = pcm16(440,8000.0,48000,1)
+    assert(data.len() == 96000)
+    let amplitude = loudest(data,true) ?? 0.0
+    assert(amplitude > 7998.0 && amplitude < 8001.0)
+    let rms = loudest(data,false) ?? 0.0
+    assert(rms > 5655.0 && rms < 5660.0)
+    assert((loudest(pcm16(750,1300.0,48000,1),true) ?? 100.0) < 0.1)
+    assert((try loudest([0],false)) is .Err(_))
+}

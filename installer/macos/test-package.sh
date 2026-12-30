@@ -29,7 +29,13 @@ for file in "$app/Contents/MacOS/"*; do
     fi
     otool -l "$file" | grep -E 'minos 13\.0$'
 done
-python3 tests/launch.py "$app/Contents/MacOS/orvia"
+tools=target/orvia-tools
 if [[ ${2:-} == --route ]]; then
-    python3 installer/macos/test-route.py "$app/Contents/MacOS/orvia-engine"
+    # Restore the executable bit lost in the probe artifact.
+    tools="$work/orvia-tools"
+    install -m755 target/mac-probes/orvia-tools "$tools"
+fi
+"$tools" launch "$app/Contents/MacOS/orvia"
+if [[ ${2:-} == --route ]]; then
+    "$tools" test-route "$app/Contents/MacOS/orvia-engine"
 fi

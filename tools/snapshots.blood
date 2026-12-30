@@ -113,6 +113,7 @@ fn capture_frame(mut child: std.sys.IoChild, dir: str, scene: str) -> image.Imag
 } fails { std.sys.IoError } {
     let previous = Vec.new<u8>()
     let since = 0u64
+    let visible = false
     let deadline = Deadline.after(60)
     let file = "$dir/window.png"
     while std.perf.now_ns() < deadline.at {
@@ -122,6 +123,7 @@ fn capture_frame(mut child: std.sys.IoChild, dir: str, scene: str) -> image.Imag
         let result = std.sys.Process.run_status(search)?
         let ids = std.text.split_whitespace(result.stdout)
         if ids.len() > 0 {
+            visible = true
             let grab = command(["import","-window",ids[ids.len()-1].clone(),"-depth","8","PNG24:$file"])
             grab.timeout_ns = 10*SECOND
             let _ = capture(grab)?
@@ -144,7 +146,9 @@ fn capture_frame(mut child: std.sys.IoChild, dir: str, scene: str) -> image.Imag
         std.sys.Stdio.eprintln("Could not save the root window")
     }
     if (try run(["xwininfo","-root","-tree"])) is .Err(_) { std.sys.Stdio.eprintln("Could not list windows") }
-    fail problem("Window for $scene did not settle")
+    let detail = if !visible { "no visible window" }
+        else if previous.len() == 0 { "no painted frame" } else { "frames kept changing" }
+    fail problem("Window for $scene did not settle ($detail)")
 }
 
 struct Scene { name: str, language: str, cpu: str = "avx" }
@@ -229,13 +233,18 @@ fn snapshots(rest: [str]) needs {
     compile(["linux-snapshots"])?
     let dir = scratch(std.sys.temp_dir())?
     defer discard_tree(dir)
-    let manager = Environment.current().start(["openbox","--sm-disable"])?
+    // Openbox advertises _NET_SUPPORTING_WM_CHECK before it can manage
+    // clients. A MapRequest in that interval can leave the first window
+    // unmapped indefinitely. Wait for the post-startup command on this X server.
+    let id = std.sys.Process.pid()
+    let mark = "xprop -root -f _ORVIA_WM_READY 32c -set _ORVIA_WM_READY $id"
+    let manager = Environment.current().start(["openbox","--sm-disable","--startup",mark])?
     defer manager.abort()
     let result = try {
         let deadline = Deadline.after(10)
-        while !capture(command(["xprop","-root","_NET_SUPPORTING_WM_CHECK"]))?.contains("window id #") {
+        while std.text.trim(capture(command(["xprop","-root","-notype","_ORVIA_WM_READY"]))?) != "_ORVIA_WM_READY = $id" {
             running(mut manager,"Openbox")?
-            deadline.again("Openbox did not acquire the display")?
+            deadline.again("Openbox did not finish starting")?
         }
         render_scenes(dir,args.has("--update"))?
     }

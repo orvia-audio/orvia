@@ -157,21 +157,29 @@ fn poll_windows(handle: std.cell.Cell<u64>, ja: u32, ms: u32) -> u32 needs { Tas
     if handle.get() == 0 { handle.set(tray_window()) }
     let window = handle.get()
     if window != 0 {
-        let _ = Taskbar.set(window,JAPANESE,ja.to_u64())
+        if Taskbar.get(window,JAPANESE) != ja.to_u64() {
+            let _ = Taskbar.set(window,JAPANESE,ja.to_u64())
+        }
         let retry = Taskbar.get(window,RETRY)
         if retry != 0 && Taskbar.ticks() >= retry { install_icon(window) }
     }
-    let _ = Taskbar.wait(0,0,ms,0x1cff,4) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
-    let msg = Message {}
-    let quit = false
-    while Taskbar.peek(mut msg,0,0,0,1) != 0 {
-        if msg.kind == 0x12 { quit = true } // WM_QUIT
-        let _ = Taskbar.translate(msg)
-        let _ = Taskbar.dispatch(msg)
+    let wait = Taskbar.wait(0,0,ms,0x1cff,4) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+    // A timeout has no queued input to drain. A sent message may still
+    // have run the window procedure synchronously, so always check ACTION.
+    if wait != 0x102 { // WAIT_TIMEOUT
+        let msg = Message {}
+        let quit = false
+        while Taskbar.peek(mut msg,0,0,0,1) != 0 {
+            if msg.kind == 0x12 { quit = true } // WM_QUIT
+            let _ = Taskbar.translate(msg)
+            let _ = Taskbar.dispatch(msg)
+        }
+        if quit { return 2 }
     }
-    if quit { return 2 }
     if window == 0 { return 0 }
-    Taskbar.set(window,ACTION,0).to_u32()
+    let action = Taskbar.get(window,ACTION)
+    if action != 0 { let _ = Taskbar.set(window,ACTION,0) }
+    action.to_u32()
 }
 
 fn close_windows(window: u64) needs { Taskbar } {

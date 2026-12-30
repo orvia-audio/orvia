@@ -257,6 +257,11 @@ pub fn DeepFilter.new(limit: u16) -> DeepFilter needs { Kernels } {
                  fft: Fourier.new(960), window: window960(), limit, strength: wet(limit) }
 }
 
+fn DeepFilter.adopt_right(mut d: DeepFilter) {
+    let left = d.left.stream.view_of_mut()
+    left[0] = d.right.stream.view_of()[0]
+}
+
 /// Each active channel has 30 ms algorithmic delay, including at a 0 dB limit.
 pub fn DeepFilter.process(mut d: DeepFilter, mut l: [f32], mut r: [f32], stereo: bool, split: bool,
                           limit: u16) needs { Kernels } {

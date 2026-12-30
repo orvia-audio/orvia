@@ -40,7 +40,9 @@ pub struct Processor {
     controls: Controls
     filter: Filter
     tone: Dynamics
-    linked: bool
+    linked: bool = true
+    joining: u64 = 0
+    keep_right: bool = false
     delay: u64
     queue: [Meter; 3] = [Meter {}; 3]
     head: u64 = 0
@@ -55,7 +57,24 @@ pub fn Processor.new(controls: Controls) -> Processor needs { Kernels } {
         .WebRtc => .Web(Box.new(WebRtc { fft: WebFourier.new() }))
     }
     let delay = if controls.method is .Off { 0u64 } else if controls.method is .DeepFilterNet3 { 3u64 } else { 1u64 }
-    Processor { controls, filter, tone: Dynamics.new(controls.tone), linked: !controls.average, delay }
+    Processor { controls, filter, tone: Dynamics.new(controls.tone), delay }
+}
+
+/// Only a different suppression method needs a new processor. Keep the
+/// delayed inputs, meter queue and gain envelope on a live channel change.
+pub fn Processor.reconfigure(mut p: Processor, next: Controls) -> bool {
+    if next.method != p.controls.method { return false }
+    if next.average != p.controls.average {
+        p.tone.channels(next.average)
+        // Feed mono into both histories until the pending stereo audio
+        // has played, then crossfade to a single history over one block.
+        p.joining = if next.average && !p.linked { p.delay+1 } else { 0 }
+        p.controls.average = next.average
+    }
+    if next.tone != p.controls.tone || next.limit_db != p.controls.limit_db {
+        p.adjust(next.tone,next.limit_db)
+    }
+    true
 }
 
 /// Update the tone and suppression strength without clearing model history.
@@ -69,6 +88,23 @@ pub fn Processor.adjust(mut p: Processor, tone: Tone, limit_db: u16) {
     if x.is_finite() { x.clamp(-1.0,1.0) } else { 0.0 }
 }
 
+// Prefer the more audible history when folding two adaptive filters into
+// one. Break ties by signal content so swapping the cables gives the same
+// mono result, even when the delayed blocks are completely silent.
+fn prefer_right(l: [f32], r: [f32], fallback: bool) -> bool {
+    let left = 0.0f64
+    let right = 0.0f64
+    for i in 0..480 {
+        left += l[i].to_f64()*l[i].to_f64()
+        right += r[i].to_f64()*r[i].to_f64()
+    }
+    if left != right { return right > left }
+    for i in 0..480 {
+        if l[i].to_bits() != r[i].to_bits() { return r[i].to_bits() > l[i].to_bits() }
+    }
+    fallback
+}
+
 fn Processor.suppress(mut p: Processor, mut frames: [f32]) needs { Kernels } {
     let l = [0.0f32; 480]
     let r = [0.0f32; 480]
@@ -80,29 +116,51 @@ fn Processor.suppress(mut p: Processor, mut frames: [f32]) needs { Kernels } {
     }
     // After the first difference equal inputs no longer imply equal histories.
     let split = p.linked && mismatch != 0
-    if split { p.linked = false }
-    let stereo = !p.controls.average && !p.linked
+    if split {
+        p.linked = false
+        p.keep_right = prefer_right(l,r,false)
+    }
+    let stereo = !p.linked
+    let adopt = p.joining == 1 && p.keep_right
     p.filter = match move p.filter {
         .Off => .Off
         .Web(boxed) => {
             let state = boxed.view_of_mut()
             state[0].process(mut l, mut r, stereo, split)
+            if adopt { state[0].left = state[0].right }
             .Web(move boxed)
         }
         .Rn(boxed) => {
             let state = boxed.view_of_mut()
             state[0].process(mut l, mut r, stereo, split)
+            if adopt { state[0].left = state[0].right }
             .Rn(move boxed)
         }
         .Deep(boxed) => {
             let state = boxed.view_of_mut()
             state[0].process(mut l, mut r, stereo, split, p.controls.limit_db)
+            if adopt { state[0].adopt_right() }
             .Deep(move boxed)
         }
     }
-    for i in 0..480 {
-        frames[2*i] = l[i]
-        frames[2*i+1] = if stereo { r[i] } else { l[i] }
+    if p.joining != 0 {
+        p.joining -= 1
+        p.linked = p.joining == 0
+        if !p.linked { p.keep_right = prefer_right(l,r,p.keep_right) }
+        for i in 0..480 {
+            let x = (l[i]+r[i])*0.5
+            if p.linked {
+                let target = if adopt { r[i] } else { l[i] }
+                x += (target-x)*((i+1).to_f32()/480.0)
+            }
+            frames[2*i] = x
+            frames[2*i+1] = x
+        }
+    } else {
+        for i in 0..480 {
+            frames[2*i] = l[i]
+            frames[2*i+1] = if stereo { r[i] } else { l[i] }
+        }
     }
 }
 

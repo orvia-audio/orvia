@@ -12,7 +12,7 @@ Package {
             "readlink", "dlsym", "_NSGetEnviron", "_NSGetExecutablePath", "realpath",
             "getenv", "getpid", "free", "xcb_*"]
         common: Link { c_sources: ["audio.c"], c_flags: ["-std=c23"] }
-        windows: Link { c_sources: ["endpoints.c", "wasapi.c"], libs: ["ole32", "user32", "shell32"] }
+        windows: Link { c_sources: ["endpoints.c", "wasapi.c"], libs: ["avrt", "ole32", "user32", "shell32"] }
         macos: Link {
             c_sources: ["endpoints.c", "apple.m"]
             c_flags: ["-fobjc-arc"]

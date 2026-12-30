@@ -4,6 +4,22 @@ static unsigned long long simulated_ms;
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+// Exercise registration, an unavailable service and a failed release
+// without depending on the host's multimedia task configuration.
+#include <avrt.h>
+#include <assert.h>
+static unsigned registrations, releases;
+static HANDLE test_register(LPCWSTR name, LPDWORD index) {
+    assert(!wcscmp(name,L"Audio") && !*index);
+    *index=4;
+    return ++registrations==1 ? NULL : (HANDLE)&registrations;
+}
+static BOOL test_revert(HANDLE task) {
+    assert(task==(HANDLE)&registrations);
+    return ++releases!=1;
+}
+#define AvSetMmThreadCharacteristicsW test_register
+#define AvRevertMmThreadCharacteristics test_revert
 // Exercise the actual Windows clock conversion in the period tests. A
 // millisecond override in audio_ticks would hide a switch to a coarse clock.
 static BOOL test_counter(LARGE_INTEGER *result) {
@@ -17,9 +33,12 @@ static BOOL test_counter(LARGE_INTEGER *result) {
 #else
 #define ORVIA_TEST_TIME simulated_ms
 #endif
+#define ORVIA_TEST_TRACE
 #include "../platform/audio.c"
 #ifdef _WIN32
 #undef QueryPerformanceCounter
+#undef AvSetMmThreadCharacteristicsW
+#undef AvRevertMmThreadCharacteristics
 #endif
 #include <assert.h>
 #include <stdio.h>
@@ -492,7 +511,87 @@ static void simultaneous_transfer(void) {
     orvia_audio_close((uint64_t)s);
 }
 
+#ifdef _WIN32
+static void worker_scope(void) {
+    orvia_audio_worker(0,0,1);
+    orvia_audio_worker(0,0,0);
+    assert(registrations==1 && !releases && !audio_task);
+    orvia_audio_worker(0,0,1);
+    orvia_audio_worker(0,0,1);
+    assert(registrations==2 && audio_task);
+    orvia_audio_worker(0,0,0);
+    orvia_audio_worker(0,0,1);
+    assert(registrations==2 && releases==1 && audio_task);
+    orvia_audio_worker(0,0,0);
+    orvia_audio_worker(0,0,0);
+    assert(releases==2 && !audio_task);
+}
+#endif
+
+static void callback_trace(void) {
+    assert(!audio_trace_new(NULL) && !audio_trace_new("0") && !audio_trace_new("10"));
+    AudioTrace *t=audio_trace_new("1");
+    assert(t);
+    Stream *s=open_stream(1,1,NULL);
+    float x[512*2]={0};
+    x[1]=.2f;
+    simulated_ms=1000;
+    audio_capture(s,x,512,2);
+    audio_trace_callback(t,s,x,512,2);
+    assert(!t->count);
+    audio_trace_worker(t,s,true,true);
+    audio_trace_callback(t,s,x,512,2);
+    assert(t->events[0].queued==512 && t->events[0].quiet==511 && !t->events[0].progress);
+    Frame block[BLOCK];
+    assert(orvia_audio_pull((uint64_t)s,block,BLOCK*2,0)==BLOCK);
+    simulated_ms+=32;
+    audio_capture(s,NULL,256,1);
+    audio_trace_callback(t,s,NULL,256,1);
+    assert(t->interval==32 && t->longest==767 && t->events[1].queued==288);
+    assert(t->events[1].progress==480 && t->events[1].at==1032 && t->events[1].quiet==256);
+    simulated_ms+=101;
+    assert(!orvia_audio_pull((uint64_t)s,block,BLOCK*2,0));
+    audio_capture(s,x,1,2);
+    audio_trace_callback(t,s,x,1,2);
+    audio_trace_worker(t,s,false,true);
+    assert(t->dropped==288 && t->events[2].dropped==288);
+    audio_trace_callback(t,s,x,512,2);
+    assert(t->count==3 && t->deadline);
+    audio_trace_worker(t,s,true,false);
+    simulated_ms+=500;
+    audio_capture(s,NULL,2,1);
+    audio_trace_callback(t,s,NULL,2,1);
+    audio_trace_worker(t,s,false,false);
+    assert(t->events[3].session==2 && t->interval==101 && !t->deadline);
+    assert(t->longest==767 && t->events[3].quiet==2);
+    orvia_audio_close((uint64_t)s);
+    free(t);
+
+    t=audio_trace_new("1");
+    assert(t);
+    s=open_stream(0,1,NULL);
+    audio_trace_worker(t,s,true,false);
+    for (unsigned i=0; i<TRACE_SLOTS+3; ++i) {
+        atomic_store(&s->last,2000+i);
+        atomic_store(&s->written,2*i+1);
+        atomic_store(&s->read,2*i);
+        atomic_store(&s->missing,i);
+        audio_trace_callback(t,s,x,1,2);
+    }
+    audio_trace_worker(t,s,false,false);
+    assert(t->count==TRACE_SLOTS+3 && t->events[3].at==2003 && t->missing==TRACE_SLOTS+2);
+    assert(t->events[2].progress==2*(TRACE_SLOTS+2)+1 && t->events[2].missing==TRACE_SLOTS+2);
+    assert(t->events[2].queued==1 && !t->events[2].quiet);
+    orvia_audio_close((uint64_t)s);
+    free(t);
+    simulated_ms=0;
+}
+
 int main(void) {
+#ifdef _WIN32
+    worker_scope();
+#endif
+    callback_trace();
     lifecycle();
     channel_layouts();
     capture_deadline();

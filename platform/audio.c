@@ -19,11 +19,26 @@ enum {
 _Static_assert(sizeof(Frame) == 8 && ATOMIC_LLONG_LOCK_FREE == 2, "real-time queue requires lock-free counters");
 
 #ifndef __APPLE__
-// The macOS backend scopes its scheduling policy to the processing task.
+#ifdef _WIN32
+#include <avrt.h>
+// MMCSS registrations belong to the calling thread. Only the dedicated
+// audio worker enters this scope, never the UI or either device callback.
+static thread_local HANDLE audio_task;
+#endif
+
 void orvia_audio_worker(uint64_t input, uint64_t output, uint32_t running) {
     (void)input;
     (void)output;
+#ifdef _WIN32
+    if (running && !audio_task) {
+        DWORD index = 0;
+        audio_task = AvSetMmThreadCharacteristicsW(L"Audio", &index);
+    } else if (!running && audio_task && AvRevertMmThreadCharacteristics(audio_task)) {
+        audio_task = NULL;
+    }
+#else
     (void)running;
+#endif
 }
 #endif
 
@@ -422,3 +437,125 @@ uint64_t orvia_audio_counter(uint64_t ptr, uint32_t kind) {
     default: return 0;
     }
 }
+
+#if defined(__APPLE__) || defined(ORVIA_TEST_TRACE)
+#include <inttypes.h>
+#include <stdio.h>
+
+// The callback is the only writer of the timeline. One endpoint retains
+// about 43 seconds of 512-frame callbacks. No samples or device names.
+enum { TRACE_SLOTS = 4096 };
+typedef struct {
+    uint64_t at, progress, missing, dropped;
+    uint32_t session, frames, queued, quiet;
+} AudioPoint;
+
+struct AudioTrace {
+    atomic_uint recording;
+    unsigned sessions, current;
+    bool measured, deadline;
+    uint64_t missing, dropped;
+    uint64_t last, interval, late_at, quiet, longest, quiet_at, frames;
+    uint64_t progress, advanced_at, stall, stall_at;
+    uint32_t smallest, largest;
+    bool audible;
+    uint64_t count;
+    AudioPoint events[TRACE_SLOTS];
+};
+
+AudioTrace *audio_trace_new(const char *setting) {
+    return setting && !strcmp(setting,"1") ? calloc(1,sizeof(AudioTrace)) : NULL;
+}
+
+void audio_trace_worker(AudioTrace *t, const Stream *s, bool running, bool deadline) {
+    if (!t) return;
+    atomic_store(&t->recording,running ? ++t->sessions : 0);
+    if (!running) {
+        // Ignore starvation as the two devices shut down sequentially.
+        t->measured=true;
+        t->deadline=deadline;
+        t->missing=atomic_load(&s->missing);
+        t->dropped=atomic_load(&s->dropped);
+    }
+}
+
+void audio_trace_callback(AudioTrace *t, const Stream *s, const float *samples,
+                          uint32_t count, uint32_t channels) {
+    unsigned session=atomic_load(&t->recording);
+    if (!session) return;
+    // Rebuilding a filter pauses measurement. Do not turn that gap into
+    // a device stall or join quiet intervals across separate runs.
+    if (t->current!=session) {
+        t->current=session;
+        t->last=t->advanced_at=t->quiet=0;
+        t->audible=false;
+    }
+    uint64_t now=atomic_load(&s->last);
+    uint64_t read=atomic_load_explicit(&s->read,memory_order_relaxed);
+    uint64_t written=atomic_load_explicit(&s->written,memory_order_relaxed);
+    uint64_t progress=s->input ? read : written;
+    if (t->advanced_at && now-t->advanced_at>t->stall) {
+        t->stall=now-t->advanced_at;
+        t->stall_at=now;
+    }
+    if (!t->advanced_at || progress!=t->progress) {
+        t->progress=progress;
+        t->advanced_at=now;
+    }
+    if (t->last && now-t->last > t->interval) {
+        t->interval = now-t->last;
+        t->late_at = now;
+    }
+    t->last=now;
+    t->frames+=count;
+    if (!t->smallest || count<t->smallest) t->smallest=count;
+    if (count>t->largest) t->largest=count;
+    uint32_t quiet=0;
+    for (uint32_t i=0; i<count; ++i) {
+        if (samples && channels && (fabsf(samples[i*channels])>=.0001f ||
+                                    fabsf(samples[i*channels+(channels>1)])>=.0001f)) {
+            t->audible=true;
+            t->quiet=0;
+        } else {
+            ++quiet;
+            if (t->audible && ++t->quiet>t->longest) {
+                t->longest=t->quiet;
+                t->quiet_at=now;
+            }
+        }
+    }
+    t->events[t->count%TRACE_SLOTS]=(AudioPoint){
+        .session=session, .at=now, .progress=progress, .frames=count,
+        .queued=(uint32_t)(written-read), .quiet=quiet,
+        .missing=atomic_load_explicit(&s->missing,memory_order_relaxed),
+        .dropped=atomic_load_explicit(&s->dropped,memory_order_relaxed)
+    };
+    ++t->count;
+}
+
+static void trace_report(FILE *out, const AudioTrace *t, bool input) {
+    const char *name=input ? "capture" : "playback";
+    if (input) fprintf(out,"Engine worker deadline request: %s\n",t->deadline ? "accepted" : "fallback");
+    fprintf(out, "Engine %s: %" PRIu64 " frames, callbacks %u..%u, longest interval %" PRIu64 " ms at %" PRIu64 ", "
+            "worker progress interval %" PRIu64 " ms at %" PRIu64 ", longest near-silence after start %.2f ms at %" PRIu64 ", "
+            "missing %" PRIu64 ", dropped %" PRIu64 "\n",
+            name, t->frames, t->smallest, t->largest, t->interval, t->late_at, t->stall, t->stall_at,
+            t->longest/48.0, t->quiet_at, t->missing, t->dropped);
+    uint64_t first=t->count>TRACE_SLOTS ? t->count-TRACE_SLOTS : 0;
+    fprintf(out,"Engine %s trace: %" PRIu64 " callbacks, %" PRIu64 " overwritten, "
+            "session/ms/frames/queued/progress/missing/dropped/quiet\n",name,t->count,first);
+    for (uint64_t i=first; i<t->count; ++i) {
+        const AudioPoint *p=&t->events[i%TRACE_SLOTS];
+        if ((i-first)%32==0) fprintf(out,"Engine %s #%" PRIu64,name,i);
+        fprintf(out," %u/%" PRIu64 "/%u/%u/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%u",
+                p->session,p->at,p->frames,p->queued,p->progress,p->missing,p->dropped,p->quiet);
+        if ((i-first)%32==31 || i+1==t->count) fputc('\n',out);
+    }
+}
+
+// Called only after uninitializing the device has joined its callbacks.
+void audio_trace_finish(AudioTrace *t, bool input) {
+    if (t && t->measured) trace_report(stderr,t,input);
+    free(t);
+}
+#endif

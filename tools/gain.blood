@@ -114,6 +114,24 @@ fn packaged_gains(engine: str, home: str, mut probe: std.sys.IoChild, watch: std
     outcome?
 }
 
+fn peer_control(tone: str, mut probe: std.sys.IoChild, mut state: GainWatch, watch: std.sys.SignalWatcher) -> str needs {
+    std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Process
+} fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let peer = std.sys.spawn_io(command([tone.clone(),"--peer"]),options)?
+    defer peer.abort()
+    let started = probe_response(mut peer,mut state,watch)?
+    ensure(started == "peer ready","Unexpected control peer response: $started")?
+    probe.write_all(b"1\n")?
+    let result = try probe_response(mut probe,mut state,watch)
+    // Reap the extra client before launching the real engine. A broken
+    // peer, including a shutdown failure, cannot result in a host handoff.
+    peer.write_all(b"0\n")?
+    wait_exit(mut peer,5,"control peer")?
+    result?
+}
+
 fn probe_session(engine: str, home: str, tone: str, watch: std.sys.SignalWatcher) -> bool needs {
     std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio
 } fails { std.sys.IoError } {
@@ -123,6 +141,11 @@ fn probe_session(engine: str, home: str, tone: str, watch: std.sys.SignalWatcher
     defer probe.abort()
     let state = GainWatch { dir: "", gain: 0, stream: .Null }
     let ready = probe_response(mut probe,mut state,watch)?
+    if ready == "start peer" {
+        ready = peer_control(tone,mut probe,mut state,watch)?
+    } else {
+        ensure(ready == "unstable control","Unexpected direct control response: $ready")?
+    }
     if ready == "unstable control" {
         ensure(probe.wait_within(5*SECOND)? is .Some(.Code { code: 7 }),"Unexpected direct control failure")?
         return false

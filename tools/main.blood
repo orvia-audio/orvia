@@ -107,12 +107,27 @@ fn Args.count(a: Args, n: u64, usage: str) fails { std.sys.IoError } {
     if a.positional.len() != n { fail problem("Usage: orvia-tools $usage") }
 }
 
+test "command options keep paths intact and reject missing or ambiguous values" {
+    let values = ["--reference","--output"]
+    let flags = ["--verify"]
+    let options = Args.parse(["--output=run=a.json","a path/tool","--verify","--reference","old build"],flags,values)?
+    options.count(1,"test")?
+    assert(options.positional[0] == "a path/tool")
+    assert(options.has("--verify") && options.get("--reference","") == "old build")
+    assert(options.get("--output","") == "run=a.json")
+    assert((try Args.parse(["--reference","--verify"],flags,values)) is .Err(_))
+    assert((try Args.parse(["--output=a","--output","b"],flags,values)) is .Err(_))
+    assert((try Args.parse(["--verify=no"],flags,values)) is .Err(_))
+    assert((try Args.parse(["--unknown"],flags,values)) is .Err(_))
+}
+
 fn help() -> str {
     r#"Run orvia-tools COMMAND from the workspace root. See docs/testing.md.
 
 Build
     prepare [--wgpu] [--miniaudio]
     version [--notices FILE] [--lab]
+    product-version VERSION [--series X.Y]
     compile arm64|x86_64|linux|linux-snapshots [--emit-ir|--from-ir] [--test-fallback]
     icon FILE [EXE ...]
     build-windows [--with-test-driver]
@@ -140,6 +155,11 @@ fn dispatch(args: Vec<str>) needs { std.sys.Signals, Panel, Metrics, Affinity, s
     let rest = args.slice(1,args.len())
     match args[0] {
         "version" => distribution(rest)?
+        "product-version" => {
+            let options = Args.parse(rest,[],["--series"])?
+            options.count(1,"product-version VERSION [--series X.Y]")?
+            line(product_version(options.positional[0],options.get("--series",MSI_SERIES))?)?
+        }
         "prepare" => prepare(rest)?
         "icon" => {
             if rest.len() == 0 { fail problem("Usage: orvia-tools icon FILE [EXE ...]") }
